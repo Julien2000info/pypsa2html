@@ -87,6 +87,7 @@ gas pipeline,#ebbca0
 gas pipeline new,#a87c62
 Gas storage,#e05b09
 gas-to-power/heat,#ee8340
+gas CHP,#8d5e56
 geothermal,#ba91b1
 Grid-scale battery,#ace37f
 ground heat pump,#2fb537
@@ -150,6 +151,7 @@ low-temperature heat for industry,#8f2727
 methanation,#c44ce6
 methane,#c44ce6
 methanol,#468c8b
+Methanol storage,#468c8b
 methanolisation,#83d6d5
 naphtha for industry,#57ebc4
 Natural charging,#7fa8c9
@@ -244,6 +246,9 @@ services urban decentral water tanks discharger,#bdd8d3
 shipping,#03a2ff
 shipping methanol,#468c8b
 shipping methanol emissions,#666666
+shipping gas,#e05b09
+shipping gas emissions,#5c5c5c
+shipping ammonia,#87d0e6
 shipping oil,#808080
 shipping oil emissions,#555555
 Smart charging,#baf238

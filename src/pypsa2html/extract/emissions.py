@@ -79,6 +79,7 @@ from ..context import BuildContext
 from .flows import (
     _cache_get,
     _link_port_totals,
+    _load_totals,
     _node_value,
     _one_port_totals,
     _resource,
@@ -106,6 +107,62 @@ _DEFAULT_INTENSITY = {
 }
 
 
+#: ``CarbonFlow.intensity`` markers: the CO2 intensity of a fuel as the network
+#: burns it (see :func:`network_fuel_intensity`), instead of a cost-table parameter.
+NETWORK_OIL_INTENSITY = ("network", "oil")
+NETWORK_GAS_INTENSITY = ("network", "gas")
+
+#: Loads drawing gas as a material (carbon not emitted by the model).
+GAS_FEEDSTOCK_LOADS = ("gas feedstock for industry",)
+
+#: Links on a fuel bus whose CO2 ports do not carry the fuel's whole carbon (a
+#: process share, refinery fuel): left out of the fuel's intensity.
+_NOT_FUEL_COMBUSTION = {"oil": ("naphtha for industry", "oil refining"), "gas": ()}
+
+
+def network_fuel_intensity(ctx, network, horizon, fuel: str) -> float | None:
+    """Input-weighted carbon content [tCO2/MWh] of ``fuel`` as the network uses it.
+
+    For every link whose bus0 is a ``fuel`` bus and that has CO2 ports, its
+    intensity is the sum of the efficiencies of those ports (atmosphere and
+    stored, so capture plants count whole); weighted by the annual input, the
+    static mean when nothing runs. ``None`` without such links. Read from the
+    network because a model may set its own intensities (PyPSA-Eur-CANEU:
+    PatEx's) while the cost table keeps technology-data's.
+    """
+    key = ("network_fuel_intensity", fuel, int(horizon))
+    files = getattr(ctx, "_files", None)
+    if files is not None and key in files:
+        return files[key]
+    links = network.links
+    bus_carrier = network.buses["carrier"]
+    users = links.index[links.bus0.map(bus_carrier).eq(fuel)
+                        & ~links.carrier.isin(_NOT_FUEL_COMBUSTION.get(fuel, ()))]
+    carbon = pd.Series(0.0, index=users)
+    for port in range(1, 6):
+        bus, eff = f"bus{port}", "efficiency" if port == 1 else f"efficiency{port}"
+        if bus not in links or eff not in links:
+            continue
+        port_carrier = links.loc[users, bus].map(bus_carrier).fillna("").astype(str)
+        co2 = port_carrier.map(lambda c: _is_atmosphere_carrier(c) or _is_stored_carrier(c))
+        carbon += links.loc[users, eff].where(co2, 0.0).fillna(0.0)
+    users = carbon.index[carbon > 0]
+    result = None
+    if len(users):
+        p0 = network.links_t.p0.reindex(columns=users, fill_value=0.0)
+        w = p0.mul(network.snapshot_weightings.generators, axis=0).sum()
+        v = carbon[users]
+        result = float((w * v).sum() / w.sum()) if w.sum() > 0 else float(v.mean())
+    if files is not None:
+        files[key] = result
+    return result
+
+
+def network_oil_intensity(ctx, network, horizon) -> float | None:
+    """:func:`network_fuel_intensity` of oil."""
+    return network_fuel_intensity(ctx, network, horizon, "oil")
+
+
 @dataclass(frozen=True)
 class CarbonFlow:
     """One row of the carbon balance.
@@ -130,6 +187,11 @@ class CarbonFlow:
     #: Reuse the value of the preceding row instead of recomputing it -- the
     #: original appended the same number twice, once per direction.
     same_as_previous: bool = False
+    #: Generators only on electricity buses: a power plant modelled as a generator
+    #: burning its fuel implicitly. Without it the "coal" row also counted the coal
+    #: *supply* generator of the EU coal bus, whose CO2 the coal-burning links
+    #: already book (PyPSA-Eur-CANEU NWE run, 2026-11-10).
+    electric_only: bool = False
 
 
 #: The carbon balance, in the order the legacy ``collection.append`` calls ran.
@@ -144,16 +206,18 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
     # is only ever one of the two, so the rows never overlap.
     CarbonFlow("OCGT", "gas", ATMOSPHERE, ("OCGT",), 2),
     CarbonFlow("OCGT", "gas", ATMOSPHERE, ("OCGT",), component="generators", sign=1.0,
-               intensity=("gas", "CO2 intensity")),
+               intensity=NETWORK_GAS_INTENSITY, electric_only=True),
     CarbonFlow("CCGT", "gas", ATMOSPHERE, ("CCGT",), 2),
     CarbonFlow("CCGT", "gas", ATMOSPHERE, ("CCGT",), component="generators", sign=1.0,
-               intensity=("gas", "CO2 intensity")),
+               intensity=NETWORK_GAS_INTENSITY, electric_only=True),
     CarbonFlow("lignite", "coal", ATMOSPHERE, ("lignite",), 2, match="prefix"),
     CarbonFlow("lignite", "coal", ATMOSPHERE, ("lignite",), component="generators", sign=1.0,
-               intensity=("lignite", "CO2 intensity"), match="prefix"),
-    CarbonFlow("coal", "coal", ATMOSPHERE, ("coal",), 2, match="prefix"),
+               intensity=("lignite", "CO2 intensity"), match="prefix", electric_only=True),
+    # Exact since 2026-12-03: as a prefix it booked "coal for industry" and "coal for
+    # cooking" as power plants (rows of their own at the end of the table).
+    CarbonFlow("coal", "coal", ATMOSPHERE, ("coal",), 2),
     CarbonFlow("coal", "coal", ATMOSPHERE, ("coal",), component="generators", sign=1.0,
-               intensity=("coal", "CO2 intensity"), match="prefix"),
+               intensity=("coal", "CO2 intensity"), match="prefix", electric_only=True),
     CarbonFlow("Sabatier", STORED, "gas", ("Sabatier",), 2, sign=1.0, match="prefix"),
     CarbonFlow("SMR", "gas", ATMOSPHERE, ("SMR",), 2),
     CarbonFlow("SMR CC", "gas", ATMOSPHERE, ("SMR CC",), 2, match="prefix"),
@@ -166,14 +230,19 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
     CarbonFlow("urban central oil boiler", "oil", ATMOSPHERE, ("urban central oil boiler",), 2),
     # Biogas: the CO2 comes out of the atmosphere and goes back into the gas
     # grid, so the same number is booked twice, in opposite directions.
-    CarbonFlow("biogas to gas", ATMOSPHERE, "biogas", ("biogas to gas",), 2, sign=1.0,
-               match="prefix"),
-    CarbonFlow("biogas to gas", "biogas", "gas", ("biogas to gas",), 2, sign=1.0, match="prefix",
+    # Exact match: port 2 of "biogas to gas CC" is CO2 *stored* (booked below); the
+    # prefix match read it as a negative uptake (EU28 run 2040,
+    # absorbed into the countries' residual fossil gas; 2026-11-18).
+    CarbonFlow("biogas to gas", ATMOSPHERE, "biogas", ("biogas to gas",), 2, sign=1.0),
+    CarbonFlow("biogas to gas", "biogas", "gas", ("biogas to gas",), 2, sign=1.0,
                same_as_previous=True),
     CarbonFlow("biogas to gas CC", "biogas", STORED, ("biogas to gas CC",), 2),
     CarbonFlow("biogas to gas CC2", ATMOSPHERE, "biogas", ("biogas to gas CC",), 3, sign=1.0),
+    # Gas carbon at the intensity the network's gas burns with (PatEx's in
+    # PyPSA-Eur-CANEU, above the cost table's): at the cost table's, a gas node
+    # received less carbon from biogas than it sent out (2026-12-01).
     CarbonFlow("biogas to gas CC3", "biogas", "gas", ("biogas to gas CC",), 1,
-               intensity=("gas", "CO2 intensity")),
+               intensity=NETWORK_GAS_INTENSITY),
     CarbonFlow("solid biomass for industry", "solid biomass", ATMOSPHERE,
                ("solid biomass for industry",), 0, sign=1.0,
                intensity=("solid biomass", "CO2 intensity")),
@@ -192,13 +261,13 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
     # BioSNG: the model calls the link "<node> solid biomass solid biomass to
     # gas", the carrier is "BioSNG".  The legacy filter matched the name.
     CarbonFlow("solid biomass solid biomass to gas", "solid biomass", "gas", ("BioSNG",), 1,
-               intensity=("gas", "CO2 intensity")),
+               intensity=NETWORK_GAS_INTENSITY),
     CarbonFlow("solid biomass solid biomass to gas1", ATMOSPHERE, "solid biomass", ("BioSNG",), 1,
-               intensity=("gas", "CO2 intensity"), same_as_previous=True),
+               intensity=NETWORK_GAS_INTENSITY, same_as_previous=True),
     CarbonFlow("solid biomass solid biomass to gas CC1", "solid biomass", "gas", ("BioSNG CC",), 1,
-               intensity=("gas", "CO2 intensity")),
+               intensity=NETWORK_GAS_INTENSITY),
     CarbonFlow("solid biomass solid biomass to gas CC2", ATMOSPHERE, "solid biomass",
-               ("BioSNG CC",), 1, intensity=("gas", "CO2 intensity"), same_as_previous=True),
+               ("BioSNG CC",), 1, intensity=NETWORK_GAS_INTENSITY, same_as_previous=True),
     CarbonFlow("solid biomass solid biomass to gas CC3", "solid biomass", STORED, ("BioSNG CC",), 2),
     CarbonFlow("solid biomass solid biomass to gas CC4", ATMOSPHERE, "solid biomass",
                ("BioSNG CC",), 2, same_as_previous=True),
@@ -235,6 +304,12 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
                ("urban central solid biomass CHP CC",), 3, sign=1.0),
     CarbonFlow("urban central solid biomass CHP CC", "BECCS", STORED,
                ("urban central solid biomass CHP CC",), 4),
+    # PyPSA-Eur-CANEU renewable waste CHP CC (`patex.renewable_waste`): the biogenic
+    # carbon of the waste comes out of the atmosphere (port 3) and is stored (port 4);
+    # the plain renewable waste CHP has no CO2 port (net zero).
+    CarbonFlow("renewable waste CHP CC", ATMOSPHERE, "BECCS", ("renewable waste CHP CC",), 3,
+               sign=1.0),
+    CarbonFlow("renewable waste CHP CC", "BECCS", STORED, ("renewable waste CHP CC",), 4),
     CarbonFlow("naphtha for industry", "oil", "process emissions", ("naphtha for industry",), 2),
     CarbonFlow("kerosene for aviation", "oil", ATMOSPHERE, ("kerosene for aviation",), 2),
     CarbonFlow("oil refining emissions", "oil", ATMOSPHERE, ("oil refining",), 2),
@@ -243,17 +318,25 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
     CarbonFlow("land transport oil emissions", "oil", ATMOSPHERE, ("land transport oil",), 2),
     CarbonFlow("shipping oil emissions", "oil", ATMOSPHERE, ("shipping oil",), 2),
     CarbonFlow("shipping methanol emissions", "methanol", ATMOSPHERE, ("shipping methanol",), 2),
+    # PyPSA-Eur-CANEU shipping fuel shares (`patex.shipping`): LNG ships, port 2 = CO2
+    CarbonFlow("shipping gas emissions", "gas", ATMOSPHERE, ("shipping gas",), 2),
     CarbonFlow("Electrobiofuels", "solid biomass", "oil", ("electrobiofuels",), 3, sign=1.0),
     CarbonFlow("Electrobiofuels", ATMOSPHERE, "solid biomass", ("electrobiofuels",), 3, sign=1.0,
                same_as_previous=True),
-    CarbonFlow("Waste CHP emissions", "Waste CHP", ATMOSPHERE, ("waste CHP",), 3, match="prefix"),
+    # exact: port 3 of "waste CHP CC" is "Waste CHP CC1" (the prefix match booked the
+    # residual of capture plants twice, EU28 report 2026-11-18)
+    CarbonFlow("Waste CHP emissions", "Waste CHP", ATMOSPHERE, ("waste CHP",), 3),
     CarbonFlow("Waste CHP CC", "Waste CHP", STORED, ("waste CHP CC",), 4),
     CarbonFlow("Waste CHP CC1", "Waste CHP", ATMOSPHERE, ("waste CHP CC",), 3),
     CarbonFlow("HVC to air", "oil", ATMOSPHERE, ("HVC to air",), 1),
-    CarbonFlow("fossil gas", "fossil gas", "gas", ("gas",), component="generators", sign=1.0,
-               intensity=("gas", "CO2 intensity")),
+    CarbonFlow("fossil gas", "fossil gas", "gas", ("gas", "gas production"),
+               component="generators", sign=1.0,
+               intensity=NETWORK_GAS_INTENSITY),
+    # Refined oil at the CO2 intensity the network's oil uses emit with (PatEx
+    # intensities in PyPSA-Eur-CANEU), not the cost table's: the oil node must
+    # receive the carbon its outflows carry (2026-11-10).
     CarbonFlow("fossil oil", "fossil oil", "oil", ("oil refining",), 1,
-               intensity=("oil", "CO2 intensity")),
+               intensity=NETWORK_OIL_INTENSITY),
     # Appended, not inserted, so that no existing entry name moves: this is the
     # second "process emissions CC" row, i.e. ``process emissions CC_2``.
     CarbonFlow("process emissions CC", "process emissions", ATMOSPHERE,
@@ -272,6 +355,80 @@ CARBON_FLOWS: tuple[CarbonFlow, ...] = (
                ("biomass-to-methanol",), 2, sign=1.0, same_as_previous=True),
     CarbonFlow("oil plants", "oil", ATMOSPHERE, ("oil",), 2),
     CarbonFlow("industry methanol", "methanol", ATMOSPHERE, ("industry methanol",), 2),
+    # Gas vehicles as their own load (PyPSA-Eur-CANEU, PatEx soft-link).
+    CarbonFlow("land transport gas emissions", "gas", ATMOSPHERE, ("land transport gas",), 2),
+    CarbonFlow("oil for industry emissions", "oil", ATMOSPHERE, ("oil for industry",), 2),
+    # Non-electric cooking (PyPSA-Eur-CANEU); coal for cooking is in the "coal"
+    # prefix row, like coal for industry.
+    CarbonFlow("gas for cooking emissions", "gas", ATMOSPHERE, ("gas for cooking",), 2),
+    CarbonFlow("oil for cooking emissions", "oil", ATMOSPHERE, ("oil for cooking",), 2),
+    # Carbon-neutral imports (PyPSA-Eur `sector.imports`, PyPSA-Eur-CANEU
+    # `import_limits.bio_imports`): bus0 is the atmosphere, p0 the CO2 taken up.
+    CarbonFlow("import biogas", ATMOSPHERE, "gas", ("import biogas",), 0, sign=1.0),
+    CarbonFlow("import bioliquids", ATMOSPHERE, "oil", ("import bioliquids",), 0, sign=1.0),
+    CarbonFlow("import gas", ATMOSPHERE, "gas", ("import gas",), 0, sign=1.0),
+    CarbonFlow("import oil", ATMOSPHERE, "oil", ("import oil",), 0, sign=1.0),
+    # Oil node closure (2026-11-10). The refinery's CO2 is carbon of the primary
+    # oil: it enters the oil node with the refined oil, then leaves it on the
+    # "oil refining emissions" row.
+    CarbonFlow("fossil oil refinery", "fossil oil", "oil", ("oil refining",), 2),
+    # All the carbon of the naphtha feedstock leaves the oil node; the naphtha
+    # node passes on its process share ("naphtha for industry", port 2), the
+    # end-of-life emissions ("HVC to air") and keeps the rest in products
+    # (``_balance_for_horizon``).
+    CarbonFlow("naphtha carbon", "oil", "naphtha", ("naphtha for industry",), 0, sign=1.0,
+               intensity=NETWORK_OIL_INTENSITY),
+    # PyPSA-Eur-CANEU industry solid waste (kilns, 2026-12-02): an exogenous CO2 load on
+    # its own bus, to the atmosphere or captured like the process emissions (port 1 =
+    # residual, port 2 = stored). Fossil fuel carbon, not process CO2.
+    CarbonFlow("industry waste fuel emissions", "industry waste fuel", ATMOSPHERE,
+               ("industry waste fuel emissions",), 1),
+    CarbonFlow("industry waste fuel CC", "industry waste fuel", STORED,
+               ("industry waste fuel CC",), 2),
+    CarbonFlow("industry waste fuel CC residual", "industry waste fuel", ATMOSPHERE,
+               ("industry waste fuel CC",), 1),
+    # Biomass gasification with capture of the separated CO2 (PyPSA-Eur-CANEU enables
+    # both, 2026-12-02): captured biogenic carbon (port 3) as an uptake into biomass
+    # sent to storage, and the carbon of the fuel made (port 1, MWh x intensity) as an
+    # uptake passed on to the fuel. Port 2 (atmosphere) holds both, so it is not read.
+    CarbonFlow("biomass-to-methanol CC", "solid biomass", STORED,
+               ("biomass-to-methanol CC",), 3),
+    CarbonFlow("biomass-to-methanol CC", ATMOSPHERE, "solid biomass",
+               ("biomass-to-methanol CC",), 3, same_as_previous=True),
+    CarbonFlow("biomass-to-methanol CC fuel", "solid biomass", "methanol",
+               ("biomass-to-methanol CC",), 1, intensity=("methanol", "CO2 intensity")),
+    CarbonFlow("biomass-to-methanol CC fuel", ATMOSPHERE, "solid biomass",
+               ("biomass-to-methanol CC",), 1, intensity=("methanol", "CO2 intensity"),
+               same_as_previous=True),
+    CarbonFlow("biomass to liquid CC fuel", "solid biomass", "oil",
+               ("biomass to liquid CC",), 1, intensity=NETWORK_OIL_INTENSITY),
+    CarbonFlow("biomass to liquid CC fuel", ATMOSPHERE, "solid biomass",
+               ("biomass to liquid CC",), 1, intensity=NETWORK_OIL_INTENSITY,
+               same_as_previous=True),
+    # Coal outside power plants (2026-12-03): industry and cooking were in the "coal"
+    # prefix row (heat and power); the PyPSA-Eur-CANEU coal boilers of the buildings
+    # (existing heating stock) had no row and fell into "other" (energy industry).
+    CarbonFlow("coal for industry emissions", "coal", ATMOSPHERE, ("coal for industry",), 2),
+    CarbonFlow("coal for cooking emissions", "coal", ATMOSPHERE, ("coal for cooking",), 2),
+    CarbonFlow("rural coal boiler", "coal", ATMOSPHERE, ("rural coal boiler",), 2),
+    CarbonFlow("urban decentral coal boiler", "coal", ATMOSPHERE,
+               ("urban decentral coal boiler",), 2),
+    # PyPSA-Eur-CANEU `patex.inventory_product_carbon` (audit #7): a generator on the
+    # atmosphere emits the bio carbon that ends in products, as the inventory allows
+    # no removal through products. Not read before 2026-12-03 (T38 EU28 2030: the
+    # reported total was short of the model's atmosphere by exactly this generator).
+    CarbonFlow("bio carbon in products", "products", ATMOSPHERE, ("bio carbon in products",),
+               component="generators", sign=1.0),
+    # PyPSA-Eur-CANEU `patex.refinery_own_use` (2026-12-22): the refining link also burns
+    # gas, so its CO2 port carries gas carbon too. In the report copy of the network
+    # (PATEX_PyPSA scripts/slim_refinery_network.py: one refining link per node, port 3 =
+    # gas, 4 = electricity, 5 = heat) the gas carbon enters the oil node from the gas
+    # node, and the fossil-oil row loses the same amount, so that both nodes balance.
+    # Zero on networks without a port 3 on the refining link.
+    CarbonFlow("refinery gas", "gas", "oil", ("oil refining",), 3, sign=1.0,
+               intensity=NETWORK_GAS_INTENSITY),
+    CarbonFlow("fossil oil refinery", "fossil oil", "oil", ("oil refining",), 3, sign=-1.0,
+               intensity=NETWORK_GAS_INTENSITY),
 )
 
 
@@ -404,6 +561,7 @@ class _Reductions:
 
     def __init__(self, ctx: BuildContext, node: str, horizon: int):
         self.network = ctx.networks[horizon]
+        self.horizon = horizon
         self.selection = {
             component: _select(ctx, self.network, node, component, horizon)
             for component in ("links", "generators")
@@ -422,7 +580,11 @@ class _Reductions:
 
     def total(self, flow: CarbonFlow) -> float:
         static = getattr(self.network, flow.component).loc[self.selection[flow.component]]
-        selected = static.index[_carrier_mask(static, flow)]
+        mask = _carrier_mask(static, flow)
+        if flow.electric_only and "bus" in static:
+            carrier = static["bus"].map(self.network.buses["carrier"])
+            mask &= carrier.isin(["AC", "low voltage"])
+        selected = static.index[mask]
         if len(selected) == 0:
             return 0.0
         if flow.component == "links":
@@ -439,7 +601,14 @@ class _Reductions:
 def _flow_value(ctx: BuildContext, reductions: _Reductions, flow: CarbonFlow) -> float:
     """One row of the carbon balance, in MtCO2."""
     value = flow.sign * reductions.total(flow)
-    if flow.intensity is not None:
+    if flow.intensity in (NETWORK_OIL_INTENSITY, NETWORK_GAS_INTENSITY):
+        fuel = flow.intensity[1]
+        intensity = network_fuel_intensity(ctx, reductions.network, reductions.horizon, fuel)
+        if intensity is None:
+            intensity = ctx.cost(fuel, "CO2 intensity",
+                                 default=_DEFAULT_INTENSITY[(fuel, "CO2 intensity")])
+        value *= intensity
+    elif flow.intensity is not None:
         value *= ctx.cost(*flow.intensity, default=_DEFAULT_INTENSITY.get(flow.intensity, 0.0))
     return value
 
@@ -590,6 +759,45 @@ def capped_emissions(ctx: BuildContext, node: str, horizon: int) -> float | None
 
 
 # --------------------------------------------------------------------------
+def _co2_sequestered(ctx: BuildContext, reductions: "_Reductions") -> float | None:
+    """CO2 sent to geological storage by the node, read on the model's
+    ``co2 sequestered`` links (port 0, MtCO2); ``None`` if the network has none."""
+    network = reductions.network
+    if not (network.links["carrier"] == "co2 sequestered").any():
+        return None
+    flow = CarbonFlow("co2 sequestration", STORED, "co2 sequestration",
+                      ("co2 sequestered",), 0, sign=1.0)
+    return reductions.total(flow)
+
+
+def _co2_pipeline_trade(ctx: BuildContext, node: str, horizon: int) -> tuple[float, float]:
+    """(exported, imported) CO2 of ``node`` through ``CO2 pipeline`` links, MtCO2.
+
+    Read on the links that cross the node's border: per snapshot, the node's net
+    outflow over all of them; exports are its positive part, imports its negative
+    part, weighted by the snapshot weightings. Zero for the study-wide aggregate.
+    """
+    locations = ctx.locations_for(node) if hasattr(ctx, "locations_for") else None
+    if locations is None:
+        return 0.0, 0.0
+    network = ctx.networks[horizon]
+    links = network.links[network.links["carrier"] == "CO2 pipeline"]
+    if links.empty or "p0" not in network.links_t:
+        return 0.0, 0.0
+    location = network.buses["location"]
+    inside0 = links["bus0"].map(location).isin(locations)
+    inside1 = links["bus1"].map(location).isin(locations)
+    out_links = links.index[inside0 & ~inside1]   # p0 > 0: leaves the node
+    in_links = links.index[~inside0 & inside1]    # p0 > 0: enters the node
+    p0 = network.links_t.p0
+    outflow = (p0.reindex(columns=out_links).fillna(0.0).sum(axis=1)
+               - p0.reindex(columns=in_links).fillna(0.0).sum(axis=1))
+    weights = network.snapshot_weightings.generators
+    exported = float((outflow.clip(lower=0.0) * weights).sum()) / 1e6
+    imported = float(((-outflow).clip(lower=0.0) * weights).sum()) / 1e6
+    return exported, imported
+
+
 def _balance_for_horizon(ctx: BuildContext, node: str, horizon: int) -> pd.DataFrame:
     """The full carbon balance for one node and horizon, in MtCO2."""
     reductions = _Reductions(ctx, node, horizon)
@@ -610,11 +818,46 @@ def _balance_for_horizon(ctx: BuildContext, node: str, horizon: int) -> pd.DataF
         out = balance.loc[balance["source"] == bus, "value"].sum()
         return float(into - out)
 
-    # Order matters: sequestration is a balance over the rows above it, the net
-    # emission is a balance over everything including the exogenous rows.
+    # Sequestration and CO2 pipeline trade are read on the model's links (2026-11-18:
+    # sequestration was the residual of the stored node, so a country's pipeline
+    # exports showed as sequestered in it). Networks without sequestration links
+    # keep the old residual.
+    sequestered = _co2_sequestered(ctx, reductions)
+    exported, imported = _co2_pipeline_trade(ctx, node, horizon)
+    if sequestered is None:
+        sequestered = _net(STORED) - exported + imported
     extras: list[tuple] = [
-        ("co2 sequestration", "co2 sequestration", STORED, "co2 sequestration", _net(STORED))
+        ("co2 sequestration", "co2 sequestration", STORED, "co2 sequestration", sequestered),
+        ("CO2 pipeline export", "CO2 pipeline export", STORED, "co2 export", exported),
+        ("CO2 pipeline import", "CO2 pipeline import", "co2 import", STORED, imported),
     ]
+    # Naphtha carbon not emitted this year: kept in plastics and other products
+    # (PatEx / inventory convention, PyPSA-Eur-CANEU ``patex.plastics_eol_co2:
+    # false``), or emitted later through the waste stream (HVC to air, waste CHP).
+    value = lambda entry: float(balance.loc[balance["entry"] == entry, "value"].sum())  # noqa: E731
+    # Gas used as feedstock (a load on the gas buses, PyPSA-Eur-CANEU's PatEx
+    # "gas feedstock for industry"): its carbon is not emitted by the model.
+    feedstock = 0.0
+    network = reductions.network
+    loads = ctx.component_index(horizon, "loads", node)
+    loads = loads[network.loads.loc[loads, "carrier"].astype(str).isin(GAS_FEEDSTOCK_LOADS)]
+    if len(loads):
+        feedstock = float(_load_totals(ctx, horizon).reindex(loads).fillna(0.0).sum())
+        gas = network_fuel_intensity(ctx, network, horizon, "gas")
+        feedstock *= gas if gas is not None else ctx.cost(
+            "gas", "CO2 intensity", default=_DEFAULT_INTENSITY[("gas", "CO2 intensity")])
+    extras.append(("gas feedstock carbon", "gas feedstock carbon", "gas", "products",
+                   feedstock))
+    # Waste burned in waste CHPs (PyPSA-Eur-CANEU ``patex.waste_to_energy``: PatEx's
+    # non-renewable waste-to-energy): its carbon comes from the naphtha node.
+    # Plain plants emit all of it; capture plants store part and emit the residual.
+    waste = value("Waste CHP emissions") + value("Waste CHP CC") + value("Waste CHP CC1")
+    extras.append(("naphtha carbon to waste CHP", "naphtha carbon to waste CHP", "naphtha",
+                   "Waste CHP", waste))
+    extras.append((
+        "naphtha carbon in products", "naphtha carbon in products", "naphtha", "products",
+        value("naphtha carbon") - value("naphtha for industry") - value("HVC to air") - waste,
+    ))
 
     lulucf = _lulucf(ctx, node, horizon)
     if lulucf is not None:
@@ -705,6 +948,14 @@ def carbon_flows(ctx: BuildContext, node: str) -> pd.DataFrame:
     table = ctx.taxonomy.carrier_flows_carbon
     threshold = ctx.config.model.flow_threshold
     known = set(table["entry"])
+    # Atmosphere ports discovered by topology ("other: <carrier>") have no code of
+    # their own: they go to one "other emissions" row instead of being dropped
+    # (solid biomass import on the NWE run 2040 was missing from the charts).
+    for column, series in list(values.items()):
+        other = [e for e in series.index if str(e).startswith("other: ")]
+        if other:
+            values[column] = series.drop(index=other)
+            values[column]["other emissions"] = float(series[other].sum())
     folded = {column: fold_ccs_variants(series, known) for column, series in values.items()}
     out = table[["entry", "label", "unit", "code"]].copy()
     for column, series in folded.items():
@@ -714,9 +965,9 @@ def carbon_flows(ctx: BuildContext, node: str) -> pd.DataFrame:
         out[column] = mapped.where(mapped.abs() >= threshold, 0.0)
 
     for column, series in folded.items():
-        unknown = sorted(set(series.index) - known)
+        unknown = sorted(e for e in set(series.index) - known if abs(series[e]) >= threshold)
         if unknown:
-            logger.debug(
+            logger.warning(
                 "%s: %d carbon row(s) with no code: %s", column, len(unknown), unknown
             )
 

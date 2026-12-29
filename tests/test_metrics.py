@@ -401,6 +401,39 @@ def test_the_capture_kpi_sums_every_capture_edge(built_indicators):
     assert np.allclose(total.to_numpy(), parts.to_numpy())
 
 
+def test_the_carbon_capture_lines_balance(built_indicators):
+    """Captured + imported = sent to storage + used + exported (user, 2026-12-03):
+    the lines take every edge of the CO2 store node, pipeline imports apart."""
+    from pypsa2html.datafiles import load_taxonomy
+
+    data = built_indicators("BE")
+    table = flows_to_table(data.flows_co2)
+    fake = FakeData(tables={("BE", "flow.co2"): table},
+                    year_columns=list(table.columns))
+    kpis = {k.id: k for k in load_kpis()}
+
+    def total(*ids):
+        return sum(metric_series(fake, "BE", kpis[k]) for k in ids).to_numpy()
+
+    # the negaWatt reference fixture's own store is off by up to 0.2 % (2050)
+    assert np.allclose(total("co2_captured", "co2_imported"),
+                       total("co2_sequestered", "co2_utilised", "co2_exported"),
+                       rtol=5e-3, atol=1e-6)
+    # no edge of the store is left out of the lines
+    carbon = load_taxonomy().processes_carbon
+    edges = carbon[(carbon["Source"] == "stm") | (carbon["Target"] == "stm")]
+    counted = {"co2_captured", "co2_imported", "co2_sequestered", "co2_utilised",
+               "co2_exported"}
+    from pypsa2html.metrics import _matches
+
+    for _, e in edges.iterrows():
+        label = f"{e['Source']}>{e['Target']}>{e['Type']}"
+        hits = [k for k in counted
+                if any(_matches(label, r, kpis[k].match) for r in kpis[k].rows)
+                and not any(_matches(label, r, kpis[k].match) for r in kpis[k].exclude)]
+        assert len(hits) == 1, (label, hits)
+
+
 # -- prices ------------------------------------------------------------------------
 
 def test_price_statistics():
@@ -444,3 +477,43 @@ def test_after_places_a_project_kpi_under_its_anchor():
     assert ids[i + 1: i + 3] == ["x1", "x2"]
     with pytest.raises(ValueError, match="names no KPI"):
         load_kpis([{"id": "y", "source": "capacity", "after": "nope"}])
+
+
+def test_parse_pypsa_summary_single_header_layout():
+    """Current PyPSA-Eur metrics.csv: one header row with the years."""
+    csv = ",2030,2040\nelectricity_price_mean,64.1,60.6\nco2_shadow,0.0,1.0\n"
+    table = parse_pypsa_summary(pd.read_csv(pd.io.common.StringIO(csv), header=None))
+    assert list(table.columns) == ["2030", "2040"]
+    assert table.loc["electricity_price_mean", "2040"] == pytest.approx(60.6)
+
+
+def test_capture_lines_list_their_sources():
+    """Info icon of the capture lines (user, 2026-12-03): every capture process
+    has a readable name, and the lines list what their rows count."""
+    from types import SimpleNamespace
+
+    from pypsa2html.charts.keyfigures import FLOW_PROCESS_NAMES, info_icon, kpi_sources
+    from pypsa2html.datafiles import load_taxonomy
+    from pypsa2html.metrics import load_kpis
+
+    tax = load_taxonomy()
+    ctx = SimpleNamespace(taxonomy=tax)
+    carbon = tax.processes_carbon
+    into_store = set(carbon.loc[(carbon["Target"] == "stm")
+                                & (carbon["Source"] != "co2imp_ghg"), "Value_Code"])
+    assert into_store <= set(FLOW_PROCESS_NAMES), into_store - set(FLOW_PROCESS_NAMES)
+
+    kpis = {k.id: k for k in load_kpis()}
+    total = kpi_sources(ctx, kpis["co2_captured"])
+    assert "direct air capture" in total and not any("pipeline" in s for s in total)
+    assert kpi_sources(ctx, kpis["co2_captured_dac"]) == ["direct air capture"]
+    fossil = kpi_sources(ctx, kpis["co2_captured_fossil"])
+    assert "CCGT with capture" in fossil and "industry waste fuel with capture" in fossil
+    assert not any("biomass" in s for s in fossil)
+    parts = [kpi_sources(ctx, kpis[i]) for i in (
+        "co2_captured_process", "co2_captured_fossil", "co2_captured_biogenic",
+        "co2_captured_dac")]
+    # the parts cover the total exactly
+    assert sorted(s for p in parts for s in p) == sorted(total)
+    assert kpi_sources(ctx, kpis["fec_total"]) == []
+    assert 'class="p2h-info"' in info_icon("x", ["a < b"]) and "a &lt; b" in info_icon("", ["a < b"])

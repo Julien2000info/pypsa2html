@@ -83,6 +83,9 @@ class NetworkCostsSpec:
     node: str | None
     references: dict
     segments_file: str | None = DEFAULT_SEGMENTS_FILE
+    #: Adjective of the tariff area in the texts ("Belgian" for pypsa-wal; "national"
+    #: for a table with one row set per country).
+    tariff_area: str = "Belgian"
 
     @classmethod
     def from_config(cls, ctx) -> NetworkCostsSpec:
@@ -92,6 +95,7 @@ class NetworkCostsSpec:
             node=raw.get("node"),
             references=dict(raw.get("references") or {}),
             segments_file=raw.get("segments_file", DEFAULT_SEGMENTS_FILE),
+            tariff_area=str(raw.get("tariff_area") or "Belgian"),
         )
 
 
@@ -106,10 +110,6 @@ def calibrated_table(ctx: BuildContext, node: str) -> pd.DataFrame | None:
     builders fall back to the network view alone.
     """
     spec = NetworkCostsSpec.from_config(ctx)
-    if spec.node is None:
-        return None
-    if str(node) != str(spec.node):
-        return None
     raw = ctx.read_csv(spec.file, base="results")
     if raw is None:
         return None
@@ -117,7 +117,24 @@ def calibrated_table(ctx: BuildContext, node: str) -> pd.DataFrame | None:
     if missing:
         logger.warning("%s: missing column(s) %s, network-cost view skipped", spec.file, missing)
         return None
-    out = raw.copy()
+    if "node" in raw.columns:
+        # One table for many nodes (EU28, 2026-12-03): rows per location; a group or
+        # the study-wide node sums its members' rows (shares are not summed).
+        raw = raw.assign(node=raw["node"].astype(str))
+        if str(node) in set(raw["node"]):
+            out = raw.loc[raw["node"] == str(node)]
+        else:
+            locations = ctx.locations_for(str(node)) if hasattr(ctx, "locations_for") else None
+            members = set(raw["node"]) if locations is None else {str(c) for c in locations}
+            out = raw.loc[raw["node"].isin(members) & (raw["view"] != "share")]
+        if out.empty:
+            return None
+        out = out.drop(columns="node")
+    else:
+        if spec.node is None or str(node) != str(spec.node):
+            return None
+        out = raw
+    out = out.copy()
     out["year"] = out["year"].astype(int).astype(str)
     out["value"] = pd.to_numeric(out["value"], errors="coerce").fillna(0.0)
     return out
@@ -199,7 +216,8 @@ def _first_horizon_nominal(ctx: BuildContext) -> pd.Series:
     return nominal
 
 
-def branch_costs(ctx: BuildContext, node: str) -> pd.DataFrame | None:
+def branch_costs(ctx: BuildContext, node: str, *,
+                 study_wide: bool = False) -> pd.DataFrame | None:
     """Model cost of the branches leaving (or inside) ``node``, M€/a.
 
     Long table: ``network`` (electricity / methane / hydrogen / CO2),
@@ -215,14 +233,15 @@ def branch_costs(ctx: BuildContext, node: str) -> pd.DataFrame | None:
       annuity, which for ``existing`` is a model valuation of a sunk asset.
 
     ``None`` for the study-wide node, where every branch is internal and the
-    split by neighbour says nothing.
+    split by neighbour says nothing -- unless ``study_wide``: then every branch
+    counts in full as :data:`INTERNAL` (the totals of the tariff view).
     """
     if getattr(ctx, "networks", None) is None or not getattr(ctx, "horizons", None):
         return None
     locations = ctx.locations_for(node)
-    if locations is None:
+    if locations is None and not study_wide:
         return None
-    inside = {str(c) for c in locations}
+    inside = None if locations is None else {str(c) for c in locations}
     first = min(ctx.horizons)
     nominal0 = _first_horizon_nominal(ctx)
     rows = []
@@ -234,8 +253,11 @@ def branch_costs(ctx: BuildContext, node: str) -> pd.DataFrame | None:
         br = _branches(n)
         if br.empty:
             continue
-        in0 = br.loc0.astype(str).isin(inside)
-        in1 = br.loc1.astype(str).isin(inside)
+        if inside is None:
+            in0 = in1 = pd.Series(True, index=br.index)
+        else:
+            in0 = br.loc0.astype(str).isin(inside)
+            in1 = br.loc1.astype(str).isin(inside)
         touch = in0 | in1
         br = br.loc[touch]
         if br.empty:

@@ -64,7 +64,10 @@ def test_carbon_sankey_dead_edges_do_not_increase(tax, producible_codes):
     """
     referenced = set(tax.processes_carbon["Value_Code"].dropna())
     dead = sorted(referenced - producible_codes)
-    assert len(dead) <= 17, f"new dead carbon Sankey edge(s): {dead}"
+    # 19: +2 gas imported / exported by pipeline (`emmgasimp`, `emmgasexp`), like the
+    # EU-pool edges computed in the carbon closure, not by a carrier mapping
+    # (2026-11-18).
+    assert len(dead) <= 19, f"new dead carbon Sankey edge(s): {dead}"
 
 
 def test_codes_added_by_the_pypsa_wal_fork_are_producible(tax, producible_codes):
@@ -113,16 +116,52 @@ def test_energy_sankey_unresolved_edges_do_not_increase(tax, produced_codes):
     """
     referenced = set(tax.processes_energy["Value_Code"].dropna())
     # 200: +1 for `prenatbev` (pypsa-wal natural charging; négaWatt has no split).
-    assert len(referenced - produced_codes) <= 200
+    # 212: +12 for CAN-CLIMACT (current PyPSA-Eur carriers absent from the
+    # négaWatt reference): biomass-to-methanol (2), three heat vents, oil-refining
+    # losses, bioliquids, PHS losses, and the main inputs of the process nodes
+    # (`hydmtn`, `elchbn`, `encebf`, computed when the graph is closed) plus
+    # `hbnh2` (Haber-Bosch hydrogen input, its own code).
+    # 215: +3 for PyPSA-Eur-CANEU's own transport loads (aviation and shipping
+    # electricity, hydrogen rail).
+    # 220: +5 for PyPSA-Eur-CANEU's non-electric cooking loads (gas, oil, coal,
+    # solid biomass, hydrogen).
+    # 227: +7 for PyPSA-Eur-CANEU's import limits (imported biomethane, synthetic
+    # methane, bioliquids, synthetic oil; modelled domestic gas, oil, coal).
+    # 231: +4: liquid fuel exports of a node (`proexppet`, computed) and modelled
+    # imports of hydrogen, ammonia, methanol.
+    # 232: +1 thermal storage standing losses (`losstes`, computed).
+    # 233: +1 natural gas exports of a producing node (`proexpgaspe`, computed:
+    # Norwegian gas fields in the PyPSA-Eur-CANEU NW Europe run).
+    # 245: +12 for the EU pools and capture (2026-11-18): oil, methanol, coal and
+    # uranium from / to the EU pool, solid biomass from the import pool, the two
+    # capture process nodes (main inputs `gazgic`, `encbic`, computed; capture
+    # electricity `prelcgic`, `prelcbic`, `prelcpcc`; biomass CC losses).
+    # 247: +2 condensation heat gains of biomass CHPs and gas boilers (`lhvbchp`,
+    # `lhvgas`: outputs above the fuel's LHV).
+    # 249: +2 gas imported by pipeline (`procimpgaspipe`, measured) and oil from
+    # the EU pool burnt in power plants (`proeupoilpe`).
+    # 250: +1 decentral solar thermal primary to final (`pressthpefe`).
+    # 252: +2 PyPSA-Eur-CANEU shipping fuel shares: LNG and ammonia ships
+    # (`presgazcfwati`, `preammwati`).
+    # 253: +1 AC line losses inside a region (`preltrloss`, computed from the lines).
+    # 255: +2 EV charging drawn from the grid when the BEV node is folded
+    # (`prebevfe`, `prenatbevfe`, computed; labels of the two edges).
+    # 259: +4 PyPSA-Eur-CANEU coal boilers of the buildings (heat and losses, rural and
+    # urban decentral: `prescmscfrb`, `prescmscfudb`, `losscb`, `losscbb`).
+    # 262: +3 PyPSA-Eur-CANEU refinery own use (gas, electricity, heat into the oil
+    # refining node: `gazoilref`, `elcoilref`, `vapoilref`; report copy of the network).
+    assert len(referenced - produced_codes) <= 262
 
 
 def test_value_codes_reused_across_edges_are_known(tax):
     """A reused Value_Code makes two Sankey links read the same number."""
     vc = tax.processes_energy["Value_Code"].dropna()
     reused = sorted(set(vc[vc.duplicated(keep=False)]))
-    # prebatelcdloss / prebatloss are intentional (battery losses on two arcs);
-    # `lll` is a placeholder pasted into two unrelated loss edges.
-    assert reused == ["lll", "prebatelcdloss", "prebatloss"]
+    # `lll` is a placeholder pasted into two unrelated loss edges (no flow maps
+    # to it). The home-battery losses (`prebatelcdloss`, `prebatloss`) were on
+    # two identical arcs each and were drawn twice (battery node out > in by the
+    # home-battery losses; 2026-12-01).
+    assert reused == ["lll"]
 
 
 def test_every_produced_carbon_code_is_consumed(tax):

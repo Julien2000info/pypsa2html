@@ -277,6 +277,15 @@ def _long_rows(node: str, key: str, table: pd.DataFrame) -> pd.DataFrame:
     return long
 
 
+def report_nodes(ctx) -> list:
+    """The nodes the report covers: every node, or only the synthetic ones (country
+    groups, other groups, the study-wide sum) when ``output.real_node_pages`` is off."""
+    output = getattr(getattr(ctx, "config", None), "output", None)
+    if getattr(output, "real_node_pages", True):
+        return list(ctx.nodes)
+    return [n for n in ctx.nodes if n.aggregate]
+
+
 def collect(ctx, kpis: list[KPI], *, data=None) -> tuple[pd.DataFrame, dict]:
     """Compute the summary of ``ctx``: the long table and the table inventory.
 
@@ -286,6 +295,7 @@ def collect(ctx, kpis: list[KPI], *, data=None) -> tuple[pd.DataFrame, dict]:
     """
     data = data or ContextScenarioData(ctx)
     node_keys, system_keys = summary_tables(ctx.config, kpis)
+    nodes = report_nodes(ctx)
     parts: list[pd.DataFrame] = []
     inventory: dict[str, list[str]] = {}
     errors: list[str] = []
@@ -311,19 +321,19 @@ def collect(ctx, kpis: list[KPI], *, data=None) -> tuple[pd.DataFrame, dict]:
 
         horizon_pass(ctx, [k for k in node_keys + system_keys
                            if k.startswith(late + ("global.",))])
-    for node in ctx.nodes:
+    for node in nodes:
         for key in node_keys:
             if not key.startswith(late):
                 take(node.code, key)
     for key in system_keys:
         take(SYSTEM, key)
-    for node in ctx.nodes:
+    for node in nodes:
         for key in node_keys:
             if key.startswith(late):
                 take(node.code, key)
 
     kpi_parts = []
-    for node in [SYSTEM, *[n.code for n in ctx.nodes]]:
+    for node in [SYSTEM, *[n.code for n in nodes]]:
         values = evaluate_kpis(data, node, kpis)
         if values.empty:
             continue
@@ -376,7 +386,7 @@ def build_summary(ctx, kpis: list[KPI] | None = None, *, data=None) -> tuple[dic
         "horizons": [int(h) for h in ctx.horizons],
         "year_columns": [str(y) for y in ctx.year_columns],
         "horizon_weights": {str(k): float(v) for k, v in weights.items()},
-        "nodes": _node_records(ctx.nodes),
+        "nodes": _node_records(report_nodes(ctx)),
         "focus": ctx.nodes.focus,
         "inputs": _inputs(ctx),
         "settings": settings_from_config(ctx.config),

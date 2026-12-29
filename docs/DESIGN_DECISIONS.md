@@ -913,3 +913,270 @@ group.
 (`dh_year`, `dh_storage`, `dh_by_price`, `dh_electric_heat`); `plots:` switches any
 of them off and nothing else reads their modules.
 
+
+## D26 — Sankey flows are read on the model; remainders only as a fallback
+
+*2026-11-18, CAN-CLIMACT branch, on PyPSA-Eur-CANEU runs (EU28 and NW Europe).*
+
+**Problem.** Many Sankey edges were the remainder that closes a node (fossil gas =
+gas used − renewable gas; a country's fossil oil = oil used − synthetic; CO2
+sequestration = captured − used; H2 trade = consumption − production; domestic gas,
+oil and solid biomass from external tables). A remainder closes the node whatever the
+mapping misses, so errors stayed invisible. Reviewing the EU28 report (J. Jacquemin)
+showed what they hid: Belgium's CO2 exported by pipeline drawn as
+sequestered; the imported biomethane into Germany dropped (NWE run); capture
+electricity unmapped; biomass CHP and condensing boiler gains booked as double
+losses; HVDC losses of Mallorca and Shetland counted twice;
+low-temperature industry heat of SE01 drawn as district heat with no supply.
+
+**Decided.** Every flow the network has is read on the network (link ports, generator
+and load outputs, snapshot-weighted). With networks loaded, the remainders are not used;
+they stay only for contexts without networks (unit tests, négaWatt reference). The
+balance check (`graph_imbalances`) then shows what is missing.
+
+| Flow | Read on |
+|---|---|
+| CO2 sequestration | port 0 of the `co2 sequestered` links |
+| CO2, gas, H2 trade between nodes | per-snapshot net flow on the border `CO2 pipeline`, `gas pipeline(s)`, `H2 pipeline(s)` (exports = positive part, imports = negative part) |
+| Electricity trade | lines and DC links at each end (D20); border-link losses fall outside the node |
+| Gas supply of a node | its `gas` generators (natural gas from outside the region, entry `fossil gas`) and `gas production`; carbon at the network's gas intensity |
+| Study-wide crude oil and refining | `oil primary` generators (entry `crude oil`) and `oil refining` output |
+| Solid biomass | the node's `solid biomass` / `unsustainable solid biomass` generators; imports = `solid biomass import` links |
+| Nuclear losses | the reactor links' own losses (`nuclear_2`) |
+| Carbon-neutral imports (`import biogas`, `import bioliquids`, `import gas`) | the link (port 0 is the atmosphere, the energy row would otherwise be dropped) |
+| Industry with capture | process nodes `bic`, `gic`: fuel + capture electricity in, losses out |
+| Outputs above the fuel's LHV (condensing boilers, biomass CHPs) | inflow "condensation heat gain" (`lhv`) into the fuel node, not a reversed loss |
+
+**EU-wide buses.** Oil, methanol, coal, uranium and imported solid biomass sit on one
+EU bus: a country has no trade in them, only a draw. Its own production serves its
+own use first; the shortfall comes "From the EU pool", the surplus goes "To the EU
+pool" (never both). Imports from outside the region appear only on the study-wide
+Sankey. A country's oil has no fossil / synthetic split: the model does not have one.
+Self-sufficiency counts the pools as imports and exports.
+
+**Decentral heat buses.** PyPSA-Eur attaches non-building heat loads to the buildings'
+decentral buses: agriculture heat to the `rural heat` bus of every node, and
+low-temperature heat for industry to the `urban decentral heat` bus where a node has no
+district heating (`scripts/prepare_sector_network.py`, `add_agriculture` and
+`add_industry`, PyPSA-Eur-CANEU `develop` 2026-11-18). Heat on a bus is fungible, so
+each load gets the bus's supply mix pro rata of its annual energy:
+
+    share(sector, bus) = annual load of the sector on the bus / annual load of the bus
+    moved(fuel, sector) = Σ_bus share(sector, bus) × heat delivered to the bus by fuel
+
+The supply mix is read per technology: heat pumps split into electricity (the
+low-voltage port) and ambient heat (delivered − electricity), boilers and resistive
+heaters on their input, solar thermal on its generator; water tanks and vents are not
+supply. `moved` leaves the `fuel → res` edges (scaled) for `fuel → ind` / `fuel → agr`;
+the code table's `vap_fe → ind` (low-temperature heat drawn as district heat) and
+`pac_fe → agr` (agriculture heat drawn as ambient heat) are removed for those loads
+(`indicators._decentral_heat_reallocation`). Before, agriculture heat was all ambient
+heat taken off the residential heat-pump edge (ambient heat, electricity and gas inputs now split correctly).
+
+**Left as sums, not remainders.** Deliveries from a secondary to a final carrier
+(`elc_se → elc_fe` …) and a primary node's outflow to its secondary node are the sum of
+the measured final uses: a pass-through, not a closure.
+
+**Tests.** `test_carbon_balance.py` runs on the two current runs when on disk: reported
+emissions = the model's atmosphere, carbon nodes balance, pool carriers never in and out
+of a country, every energy node of DE00AC, GB00AC (and SE01AC) balances, no negative edge.
+
+**Reversibility: Medium** — each reading has the old remainder as fallback in the same
+step of `_close_energy_graph` / `_close_carbon_graph`; the taxonomy rows added are listed
+in the test ratchets of `test_taxonomy_integrity.py`.
+
+## D27 — A statistics year in front of the horizons, only where a statistic exists
+
+**Problem.** Scenario charts compare horizons (2030 … 2050) but never show where the
+system stands today, so a reader cannot tell a modelled change from the starting point.
+The legacy `model.base_year` merged a historical column into *every* table through
+`year_columns`, read from per-node CSV files: charts without a historical counterpart
+(costs, prices, dispatch) got an empty or zero column, and cumulative sums counted it.
+
+**Decision.** `model.reference` (`year`, `file`, `label`) names a long table in the
+`summary.csv` format (`node, table, row, year, value, unit, source`). `year_columns` and
+the summary stay on the modelled horizons. Builders that draw a horizon comparison call
+`reference.prepend_columns` (rows × year tables) or `reference.prepend_row` (indicator
+frames) with their table key; a table absent from the file is drawn as before. The
+section builder (`build._build_section`) then shades the year on every x-axis that shows
+it, labels it, and prints the `source` texts of the tables used under the chart (the
+electricity mix too, since it became a stacked area chart in D32).
+
+Tables wired: `capacity.power` / `capacity.storage` (capacities page),
+`network_capacity.power` / `.storage` (key-figures panels), `balance.electricity`
+(electricity mix), `indicator.ghg_sector` (CO2 by sector) and `indicator.fec_matrix`
+(rows `<carrier>><sector>`, every final-energy view cut from it).
+
+**Also.** The key-figures capacity panels gain nuclear and gas power plants rated on
+their electric output (`extract.tables.plant_capacity_table`: p_nom × efficiency): the
+network table rates a power-plant Link on its fuel input (CCGT ×1.8, reactor ×3).
+
+**Tests.** `test_reference.py`.
+
+**Reversibility: High** — off unless `year` and `file` are set; no table, summary or
+cumulative sum changes.
+
+## D28 — Decentral heat drawn through one heat node; net CO2 view beside the gross one
+
+*2026-12-03, CAN-CLIMACT report review ("Data / data structure", J. Jacquemin).*
+
+**Problem.** (1) The energy Sankey drew decentral heat straight from each fuel to the
+sector, shared out pro rata of each heat bus's loads (D26): a flow the network does not
+have, and the heat demand of buildings and industry was not visible as such.
+(2) The CO2-by-sector chart books burnt biomass gross in the sectors and the carbon the
+biomass took up as negative rows; the 2025 inventory column counts no biogenic CO2, so
+the sector bars of 2025 and of the horizons were not comparable.
+
+**Decided.**
+* `Indicators.flows_sankey` (Sankey only; final-energy accounting unchanged): every
+  input's heat delivered to the `rural heat` / `urban decentral heat` buses goes into
+  node `dch` ("Decentral heat"), and from it the loads of those buses: buildings,
+  low-temperature heat of industry, agriculture heat; the difference (water tanks) to
+  losses. Both sides are read on the network; the pro-rata split is not drawn.
+  District heat keeps its path (`vap_se -> vap_fe -> res / ind`). Industrial process
+  heat stays inside the fuels for industry (PyPSA-Eur has no process-heat load).
+* `Indicators.ghg_sector_net`, section `ghg_by_sector_net`: biogenic credits moved onto
+  the burning sectors (direct biomass in full; pooled gas, oil and methanol pro rata of
+  the burners' CO2, up to the bio carbon entering the region's pool), the rest as
+  `bnr_ghg` (taken up, not re-emitted), net of the inventory correction for bio carbon
+  in products. Same rule as PATEX_PyPSA `scripts/co2_by_sector.py` (T35). The 2025
+  column is the inventory itself. The gross chart stays.
+* Fixed on the way: `fe -> res` edges reduced for heat only (the buildings' base
+  electricity was scaled with them); coal boilers of the buildings (energy and carbon),
+  coal for industry and cooking (were "heat and power"), biomass CHP CO2 (was "other
+  energy industry"), electrobiofuels uptake (was "biogas"), and the generator
+  `bio carbon in products` (missing: the 2030 total was short of the atmosphere).
+
+**Tests.** `test_ghg_net.py`; `test_carbon_balance.py` on the T38 EU28 run: totals equal
+the atmosphere, net = gross totals, the Sankey with `dch` balances (DE, GB, SE01).
+
+**Reversibility: High** — the Sankey reads `flows` again by changing one line of
+`charts/sankey.energy`; the net section is a toggle under `plots:`.
+
+## D29 — One calibrated network-cost table for many nodes (tariff view outside pypsa-wal)
+
+**Context.** PyPSA-Eur's myopic chain keeps the existing lines as a lower bound
+(`s_nom_min` = previous `s_nom_opt`) and charges their replacement-value annuity at
+every horizon; it has no grid inside a node. The tariff view of D23 (existing grid at
+its regulated cost, model increments on top) existed only for one region
+(`features.network_costs.node`, pypsa-wal's Wallonia).
+
+**Decision.** The calibrated long table may carry a `node` column. A node gets its own
+rows; a group or the study-wide node sums its members' rows, never the `share` rows.
+When the table has no electricity increment (L2), the tariff view takes the model's new
+branches (50/50, internal branches in full; for the study-wide node every branch in
+full) and shows the model's valuation of the existing branches as a memo line, not
+added. `features.network_costs.tariff_area` names the tariff area in the texts
+("Belgian", "national").
+
+**Why.** The EU28 soft-link values the existing transmission grid of each country from
+ENTSO-E's unit transmission tariffs (`PATEX_PyPSA/scripts/build_network_costs.py`). The
+same reading of the table, the same layers and the same counted / memo rules as
+pypsa-wal keep the two projects comparable. The table without a node column behaves as
+before.
+
+## D30 — Supply page: self-sufficiency per energy carrier in one chart, EU and the whole modelled region
+
+**Decided** (user, 2026-12-11). The supply page of PyPSA-Eur-CANEU runs (import caps per
+supply region) has two sections. *Self-sufficiency per energy carrier: EU and the whole
+modelled region*: **one chart** (`charts.supply_limits.SELF_SUFFICIENCY_LINES`): fossil
+gas, fossil oil, fossil fuels, hydrogen, ammonia, green molecules = hydrogen + ammonia,
+primary energy; regions of `features.self_sufficiency_regions` (else `supply_regions`;
+CAN: `EU` and `Europe` = all modelled countries, **no single country**: no CH, GB, NO
+lines); **one colour per
+carrier, the same for both regions, from the palette of the other pages** (gas, H2, NH3
+as in `tech_colors.csv`; primary energy as `ss_pe` of the energy-consumption page); the
+region is the line style (EU solid with circles, the whole region dashed, thicker, with
+squares); 100 % line.
+Primary energy follows Eurostat (production incl. ambient heat of heat pumps over
+production + net imports); no line on final energy (no official method). The
+statistics year is the first point of a line where a statistic exists (D27).
+
+*EU imports per energy vector and import caps*: summary and per-vector tables for the
+regions of `features.supply_regions` (CAN: the EU only, user 2026-12-11). Methodology of a row lives in an info icon (`keyfigures.info_icon`,
+head + bullets) on that row, as the capture lines of the key figures, not in a bullet
+paragraph under the table: e.g. the market rule of the oil and coal statistics.
+
+| | Pro | Con |
+|---|---|---|
+| **One chart, two regions (chosen)** | the design the reader knows; EU and whole area compared directly | 14 lines |
+| *One panel per carrier, every region (tried 2026-12-11, rejected by the user)* | each country readable | single countries not wanted; Norway's thousands of % needed a capped axis |
+
+**Reversibility: Easy** — `SELF_SUFFICIENCY_LINES` and `supply_regions`.
+
+## D31 — Supply page: phasing out imported gas and oil
+
+**Decided** (user, 2026-12-14). First section of the supply page (EU node only, as D30):
+*Phasing out imported fossil gas and oil: today's suppliers against the demand*
+(`charts.phaseout`), **two charts**, fossil gas then oil (crude and products), one
+stacked area each for the EU supply region. Areas: the statistics year's net imports
+per supplier group (statistics table `supply.phaseout`, PATEX_PyPSA
+`build_statistics_2025.py`), stacked top to bottom Russia, United States, Middle East,
+North Africa, Caspian, other countries, Norway, United Kingdom, domestic production
+(fixed colours, `phaseout.GROUPS`). Every import group is **held at its statistics-year
+level**, except Norway and the UK (official production forecasts, ratio rows of the
+statistics file) and domestic production (the run's production; see the revision below). Black line:
+the region's fossil demand (statistics year, then the run's fossil supply of the
+region). Reading: where the line runs below the top of the stack, the suppliers above it
+are no longer needed, Russia first. Transit partners are booked to the origin (TN to
+North Africa, TR / RS to Russia, AL to the Caspian); imports are net per partner (gross
+oil imports would exceed consumption, the EU re-exporting products).
+
+| | Pro | Con |
+|---|---|---|
+| **Two charts, regional groups (chosen)** | suppliers differ per fuel; Algeria, Kazakhstan, Libya, Iraq visible | 9 bands |
+| *One combined gas + oil chart* | one picture | mixes LNG and crude suppliers |
+| *Four groups only (Russia, US, Middle East, other)* | simpler | "other" would be the largest band |
+
+**Revised the same day** (user): imports netted **per group** (exports to a country are
+deducted from its group, so the statistics-year stack equals the demand); the Caspian is
+in "other countries" for oil; a **third chart, oil from the security point of view**
+(Norway and the UK supply only their surplus x export share to the EU, the market rule
+of the imports table; the UK, a net importer, supplies nothing; the other groups cover
+the rest in their statistics-year proportions); domestic oil in the statistics year =
+Eurostat 2024 crude + NGL (the caps' basis). The domestic band is **what the run produces**
+(user, 2026-12-14, after a version drawing the run's caps = official forecasts; the model
+may use less), the statistic in the statistics year.
+
+**Reversibility: Easy** — the section in `pages.yaml`, `phaseout.GROUPS`, the partner
+groups in `build_statistics_2025.PHASEOUT_GROUPS`.
+
+## D32 — Electricity supply mix: one stacked area chart instead of a pie per horizon
+
+**Decided** (user, 2026-12-14). The key-figures electricity mix (`keyfigures.electricity_mix`)
+was a pie with one button per year (statistics year, then each horizon). It is now one
+stacked area chart from the statistics year to the last horizon: same groups, colours
+and order (solar at the bottom, net imports on top), net imports clipped at zero as
+before, hover per group plus the total. The statistics year gets the grey band of D27
+like every other horizon chart. **Why:** the change of the mix over time reads at a
+glance, which three or four separate pies did not show.
+
+## D33 — The modern report: one page per region, drawn in the browser from a data file
+
+**Decided** (user, 2026-12-17, `html_report` brief of the CAN-CLIMACT workspace): a new,
+more generic report that other PyPSA users can run, beside the existing one (which stays
+as it is, D30-D32). Module `pypsa2html.modern`; structure and rules in
+`docs/MODERN_REPORT.md`.
+
+- **Two steps.** `collect` reads the networks through the existing extractors (same
+  numbers as the existing report: final energy, Sankeys, emissions, renewable share, heat
+  split) and writes one JSON per region; `render` writes the pages and the .ods from those
+  files in seconds, without PyPSA. A design change needs only `render`.
+- **One self-contained HTML per region** (country, all modelled countries, EU when every
+  member is modelled except Malta and Cyprus) with tabs; charts drawn by one script from
+  chart specs, so every chart follows the same rules: stacked areas with a pie per year,
+  largest series at the bottom set by the first year, pies clockwise from noon, data table
+  of the current view, PNG / PDF download, one .ods per page.
+- **Capacities read on explicit carrier lists** (`POWER_PANELS`, `STORAGE_PANELS`) rather
+  than the `tech_groups.csv` display groups: the definition (rating port, output port) is
+  readable in one place for an outside user; nuclear gets an "optimised / fixed" flag from
+  `p_nom_extendable`.
+- **Regions without config**: from the buses' `country` / `location` columns when the
+  config has no country groups.
+
+| Alternative | For | Against |
+|---|---|---|
+| *New pages in the existing manifest* | one tool | its pages are one Plotly figure per section, built in Python: no common view switch, table or download logic, an hour per full build |
+| *Plotly figures in Python, embedded* | no JS to maintain | per-view figures multiply the page size; data tables and downloads of the current view need JS anyway |
+
+**Reversibility: Easy** — the module is separate; nothing else reads it.

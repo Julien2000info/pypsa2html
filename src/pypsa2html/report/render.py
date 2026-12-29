@@ -30,6 +30,33 @@ def _env() -> Environment:
     )
 
 
+_TEMPLATE = None
+
+
+def report_template():
+    """Plotly's default look on a white plot area: horizontal grey grid lines only.
+
+    Applied as the figure's template, so a chart that sets its own background,
+    grid or zero line keeps it (user, 2026-12-02: no blue-grey plot area).
+    """
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        import plotly.graph_objects as go
+        import plotly.io as pio
+
+        template = go.layout.Template(pio.templates["plotly"])
+        template.layout.plot_bgcolor = "white"
+        grid = "#e3e3e3"
+        template.layout.xaxis.showgrid = False
+        template.layout.xaxis.zerolinecolor = "#b0b0b0"
+        template.layout.xaxis.linecolor = "#b0b0b0"
+        template.layout.xaxis.showline = True
+        template.layout.yaxis.gridcolor = grid
+        template.layout.yaxis.zerolinecolor = "#b0b0b0"
+        _TEMPLATE = template
+    return _TEMPLATE
+
+
 def figure_to_html(fig, *, plotly: str = "cdn", first_on_page: bool = False) -> str:
     """Serialise a plotly figure to an embeddable fragment.
 
@@ -38,6 +65,7 @@ def figure_to_html(fig, *, plotly: str = "cdn", first_on_page: bool = False) -> 
     ``include_plotlyjs='cdn'`` on every call, so a costs page loaded the 3 MB
     bundle five times.
     """
+    fig.update_layout(template=report_template())
     include = False
     if plotly == "inline" and first_on_page:
         include = True
@@ -95,6 +123,9 @@ def render_page(
     subtitle: str = "",
     links: list[dict] | None = None,
     footer: str | None = None,
+    aggregate_pages=frozenset(),
+    parents: dict | None = None,
+    page_nodes: dict | None = None,
 ) -> str:
     """Render one HTML page.
 
@@ -107,15 +138,34 @@ def render_page(
     default "scenario <label>" footer text (HTML).
     """
     tag = file_tag or scenario.name
+    parents = dict(parents or {})
+    aggregate_pages = set(aggregate_pages or ())
+    page_nodes = {k: list(v) for k, v in (page_nodes or {}).items() if v}
+
+    def target(p) -> str:
+        # a page built for groups only is reached through the node's group
+        code = node.code
+        if p.id in aggregate_pages and not node.aggregate:
+            code = parents.get(code, code)
+        # a page built for listed nodes only is reached through the first of them
+        if p.id in page_nodes and code not in page_nodes[p.id]:
+            code = page_nodes[p.id][0]
+        return p.filename(code, tag)
+
     nav = [
         {
             "id": p.id,
             "title": p.title,
-            "href": p.filename(node.code, tag),
+            "href": target(p),
             "shared": p.shared,
         }
         for p in manifest
     ]
+    if page.id in aggregate_pages:
+        # the region selector lists only the nodes this page exists for
+        nodes = [n for n in nodes if n.aggregate]
+    if page.id in page_nodes:
+        nodes = [n for n in nodes if n.code in page_nodes[page.id]]
     if footer is None:
         footer = f"scenario <strong>{html.escape(str(scenario.label))}</strong>"
     template = _env().get_template("page.html.j2")

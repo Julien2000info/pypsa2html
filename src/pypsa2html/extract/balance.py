@@ -236,15 +236,18 @@ def import_export_series(n, resolver, locations: list[str] | None) -> pd.Series:
         dc_out = n.links_t.p0.loc[:, dc].sum(axis=1)
         dc_in = n.links_t.p1.loc[:, dc].sum(axis=1)
     else:
-        bus0 = resolver.bus_nodes(n.lines.bus0)
-        bus1 = resolver.bus_nodes(n.lines.bus1)
-        ac_out = n.lines_t.p0.loc[:, bus0.isin(locations)].sum(axis=1)
-        ac_in = n.lines_t.p1.loc[:, bus1.isin(locations)].sum(axis=1)
+        # Only branches with exactly one end inside: an internal branch's p0 + p1
+        # is its loss, which was booked as an export (tens of TWh for a group of
+        # countries; 2026-12-01). Internal losses are the energy graph's own edge.
+        bus0 = resolver.bus_nodes(n.lines.bus0).isin(locations)
+        bus1 = resolver.bus_nodes(n.lines.bus1).isin(locations)
+        ac_out = n.lines_t.p0.loc[:, (bus0 & ~bus1).to_numpy()].sum(axis=1)
+        ac_in = n.lines_t.p1.loc[:, (bus1 & ~bus0).to_numpy()].sum(axis=1)
         dc_links = n.links.index[n.links.carrier == "DC"]
-        dc_bus0 = resolver.bus_nodes(n.links.loc[dc_links, "bus0"])
-        dc_bus1 = resolver.bus_nodes(n.links.loc[dc_links, "bus1"])
-        dc_out = n.links_t.p0.loc[:, dc_links[dc_bus0.isin(locations)]].sum(axis=1)
-        dc_in = n.links_t.p1.loc[:, dc_links[dc_bus1.isin(locations)]].sum(axis=1)
+        dc_bus0 = resolver.bus_nodes(n.links.loc[dc_links, "bus0"]).isin(locations)
+        dc_bus1 = resolver.bus_nodes(n.links.loc[dc_links, "bus1"]).isin(locations)
+        dc_out = n.links_t.p0.loc[:, dc_links[(dc_bus0 & ~dc_bus1).to_numpy()]].sum(axis=1)
+        dc_in = n.links_t.p1.loc[:, dc_links[(dc_bus1 & ~dc_bus0).to_numpy()]].sum(axis=1)
     merged = pd.concat([ac_out, ac_in, dc_out, dc_in], axis=1)
     return -merged.sum(axis=1)
 

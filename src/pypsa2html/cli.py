@@ -56,6 +56,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="write only this page id (repeatable); the left nav still lists "
         "every page in output.pages",
     )
+    p_build.add_argument(
+        "--node",
+        action="append",
+        dest="only_nodes",
+        metavar="NODE",
+        help="write only the pages of this node code (repeatable); the left nav "
+        "still lists every node",
+    )
     p_build.add_argument("--output", "-o", type=Path, default=None, help="override output.dir")
     p_build.add_argument(
         "--no-compare",
@@ -228,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             report = build_site(
                 config, scenarios=args.scenarios, only_pages=args.only_pages,
-                compare=args.compare,
+                only_nodes=args.only_nodes, compare=args.compare,
             )
         except KeyError as exc:
             print(f"error: {exc.args[0] if exc.args else exc}", file=sys.stderr)

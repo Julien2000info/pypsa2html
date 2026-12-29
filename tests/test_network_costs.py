@@ -253,3 +253,52 @@ def test_transmission_section_states_what_is_not_modelled(ctx):
     # other nodes still get the branch view
     other = nc.transmission(ctx, "BB", SECTION)
     assert other is not None and "Interconnection with Alpha" in str(other)
+
+
+# --------------------------------------------------------------------------
+# one table for many nodes (EU28: TSO tariffs per country, 2026-12-03)
+# --------------------------------------------------------------------------
+def _per_node_ctx(ctx, tmp_path):
+    rows = []
+    for node, value in (("AA", 100.0), ("BB", 40.0)):
+        for year in (2025, 2030):
+            rows.append((node, "electricity_transmission", "tariff", "L1+L3",
+                         "TSO infrastructure: tariff x consumption", year, value))
+            rows.append((node, "electricity_transmission", "share", "share",
+                         "share of national offtake", year, 0.5))
+    pd.DataFrame(rows, columns=["node", "network", "view", "layer", "item", "year",
+                                "value"]).to_csv(tmp_path / "csvs" / "nodes.csv", index=False)
+    ctx.config.features.network_costs = {"file": "csvs/nodes.csv", "segments_file": None,
+                                         "tariff_area": "national"}
+    return ctx
+
+
+def test_node_column_selects_and_sums_members(ctx, tmp_path):
+    ctx = _per_node_ctx(ctx, tmp_path)
+    aa = calibrated_table(ctx, "AA")
+    assert set(aa["view"]) == {"tariff", "share"}
+    assert aa.loc[aa.view == "tariff", "value"].tolist() == [100.0, 100.0]
+    group = calibrated_table(ctx, "AB")  # AA + BB, shares not summed
+    assert set(group["view"]) == {"tariff"}
+    assert group.groupby("year").value.sum().tolist() == [140.0, 140.0]
+    assert calibrated_table(ctx, "CC") is None
+
+
+def test_tariff_table_gets_the_model_new_branches_and_a_memo(ctx, tmp_path):
+    ctx = _per_node_ctx(ctx, tmp_path)
+    html_out = nc.transmission(ctx, "AA", SECTION)
+    assert isinstance(html_out, Html)
+    out = str(html_out)
+    assert "New lines and interconnections between nodes" in out
+    assert "Model valuation of the existing branches" in out
+    assert "share of national offtake" in out
+
+
+def test_study_wide_totals_count_every_branch_in_full(ctx):
+    ctx.locations_for = lambda code: None
+    assert branch_costs(ctx, "ALL") is None
+    every = branch_costs(ctx, "ALL", study_wide=True)
+    assert set(every["counterpart"]) == {INTERNAL}
+    # 2030: AA-BB grows 100 -> 160 at 1000 EUR/MW, new DC 40 MW at 500 EUR/MW
+    new = every[(every.year == "2030") & (every.status == "new")].value.sum()
+    assert new == pytest.approx((60 * 1000 + 40 * 500) / 1e6)

@@ -8,6 +8,7 @@ offwind-dc,Offshore wind-generated electricity,TWh,proeofdc
 hydro,Total hydropower production,TWh,prohdr
 ror,Total ror production,TWh,prohdror
 nuclear,Nuclear production,TWh,proelcnuc
+nuclear_2,Transformation losses (nuclear powerplants),TWh,lossnuc
 coal,Coal-fired power generation,TWh,proelccms
 lignite,lignite power generation,TWh,proelign
 CCGT,Gas-fired power generation,TWh,proelcgaz
@@ -54,6 +55,9 @@ land transport EV inflexible,land transport EV inflexible,TWh,preselccftra
 kerosene for aviation,aviation oil demand,TWh,preslqfcfavi
 shipping oil,shipping oil,TWh,preslqfcffrewati
 shipping methanol,shipping methanol,TWh,presngvcffrewati
+shipping gas,shipping gas,TWh,presgazcfwati
+shipping gas_2,gas to shipping gas demand,TWh,presgazcfwatidm
+shipping ammonia,shipping ammonia,TWh,preammwati
 solid biomass for industry,solid biomass for Industry,TWh,presenccfind
 solid biomass for industry CC,solid biomass for Industry,TWh,presenccfindd
 gas for industry,gas for Industry,TWh,presgazcfind
@@ -85,6 +89,16 @@ urban decentral heat,Residential and tertiary heat demand,TWh,demandheatc
 rural biomass boiler_2,rural biomass boiler losses,TWh,lossbb
 urban central water tanks charger,TES charging,TWh,pretesdhs
 gas for industry CC_2,Transformation losses gas for industry CC,TWh,lossgasind
+gas for industry CC_3,Electricity for capture (gas for industry),TWh,prelcgic
+solid biomass for industry CC_3,Electricity for capture (biomass for industry),TWh,prelcbic
+process emissions CC,Electricity for process-emission capture,TWh,prelcpcc
+urban central solid biomass CHP (LHV gain),Condensation heat gain biomass CHP,TWh,lhvbchp
+urban central solid biomass CHP CC (LHV gain),Condensation heat gain biomass CHP CC,TWh,lhvbchp
+urban central gas boiler (LHV gain),Condensation heat gain gas boiler,TWh,lhvgas
+urban decentral gas boiler (LHV gain),Condensation heat gain gas boiler,TWh,lhvgas
+rural gas boiler (LHV gain),Condensation heat gain gas boiler,TWh,lhvgas
+urban central gas CHP (LHV gain),Condensation heat gain gas CHP,TWh,lhvgas
+urban central gas CHP CC (LHV gain),Condensation heat gain gas CHP,TWh,lhvgas
 SMR_2,Transformation losses (steam methane reforming),TWh,lossmr
 SMR CC_2,Transformation losses (steam methane reforming),TWh,lossmrr
 urban central heat,Residential and tertiary DH demand,TWh,presvapcfdhs
@@ -94,6 +108,9 @@ battery charger,battery charger,TWh,probattchg
 battery charger_2,battery charger losses,TWh,probattchlos
 H2 pipeline_2,electricity to H2 compression,TWh,preelchhydcomp
 fossil oil,fossil oil,TWh,prefossiloil
+fossil gas,Natural gas supply (imports from outside the region),TWh,procimpgas
+crude oil,Crude oil supply (imports from outside the region),TWh,procimpoil
+oil refining,Refined oil products,TWh,prefossiloil
 battery discharger,battery discharger,TWh,probattdhg
 battery discharger_2,battery discharger losses,TWh,probattdhlos
 H2 turbine,hydrogen turbine,TWh,proelchyd
@@ -148,11 +165,10 @@ urban decentral water tanks charger,urban decentral water tanks charger,TWh,preu
 urban decentral water tanks discharger,urban decentral water tanks discharger,TWh,preurbtesdischarg
 waste CHP,waste CHP,TWh,prbelcchpwst
 waste CHP CC,waste CHP CC,TWh,prewstelccc
-naphtha for industry_3,oil to process emissions,TWh,prespetcfprodoil
 waste CHP_2,waste CHP to heat,TWh,prbvapchpwst
 waste CHP CC_2,waste CHP CC to heat,TWh,prewstvapcc
 HVC to air,HVC to air losses,TWh,prelosshvc
-Haber-Bosch_4,Production of ammonia from H2),TWh,prohydclamm
+Haber-Bosch_4,hydrogen input of Haber-Bosch,TWh,hbnh2
 biomass to liquid CC_2,biomass to liquid CC losses,TWh,probmliqloscc
 electricity distribution grid,electricity distribution grid losses,TWh,prelcdistloss
 electrobiofuels,electrobiofuels,TWh,probmelcbio
@@ -161,6 +177,15 @@ methanolisation_4,electricity to methanol,TWh,pretareen
 solid biomass for industry CC_2,solid biomass for Industry cc losses,TWh,presenccfinddloss
 waste CHP_3,waste CHP losses,TWh,dz
 waste CHP CC_3,waste CHP CC losses,TWh,dzzz
+renewable waste CHP,renewable waste CHP,TWh,prbelcchpwstren
+urban central solar thermal,urban central solar thermal,TWh,prbrchsth
+rural solar thermal,rural solar thermal,TWh,pressthcfres
+urban decentral solar thermal,urban decentral solar thermal,TWh,pressthcfres
+renewable waste CHP CC,renewable waste CHP CC,TWh,prbelcchpwstren
+renewable waste CHP_2,renewable waste CHP to heat,TWh,prbvapchpwstren
+renewable waste CHP CC_2,renewable waste CHP CC to heat,TWh,prbvapchpwstren
+renewable waste CHP_3,renewable waste CHP losses,TWh,losschpwstren
+renewable waste CHP CC_3,renewable waste CHP CC losses,TWh,losschpwstren
 electrobiofuels_3,electrobiofuels H2,TWh,probmelcbioh
 naphtha for industry_4,naphtha losses,TWh,prespetcfproil
 coal for industry_2,coal for industry demand,TWh,cmscfinddem
@@ -176,3 +201,50 @@ BioSNG CC_2,BioSNG CC losses,TWh,probiosnglosscc
 BEV charger,Smart charging,TWh,prebev
 BEV charger_2,BEV charging losses,TWh,prebevloss
 natural EV charging,Natural charging,TWh,prenatbev
+biomass-to-methanol,Production of methanol from biomass,TWh,promethbio
+biomass-to-methanol_2,Transformation losses (biomass to methanol),TWh,lossmethbio
+urban central heat vent,Heat vented (urban central),TWh,ventvapuc
+urban decentral heat vent,Heat vented (urban decentral),TWh,ventvapud
+rural heat vent,Heat vented (rural),TWh,ventvapr
+gas feedstock for industry,gas for non-energy,TWh,presgazcfneind
+oil refining_2,Transformation losses (oil refining),TWh,lossoilref
+unsustainable bioliquids,bioliquids to oil products,TWh,probioliq
+PHS,Pumped-hydro storage losses,TWh,lossphs
+rail electricity,electricity demand for rail network,TWh,preserail
+aviation electricity,aviation electricity demand,TWh,preselccfavi
+electricity cooling,electricity demand of residential and tertairy (cooling),TWh,preselccfres
+data centres,electricity demand of data centres,TWh,preselccfres
+shipping electricity,shipping electricity demand,TWh,preselccfwati
+H2 for rail,hydrogen demand for rail network,TWh,preshydras
+land transport gas,land transport gas demand,TWh,presgazcftra
+land transport gas_2,gas to land transport gas demand,TWh,presgazcfdem
+oil for industry,oil for industry,TWh,prespetcfind
+oil for industry_2,oil to oil for industry demand,TWh,prespetcfinddem
+gas for cooking,gas for cooking demand,TWh,presgazcfcook
+gas for cooking_2,gas to gas for cooking demand,TWh,presgazcfcookdem
+oil for cooking,oil for cooking demand,TWh,prespetcfcook
+oil for cooking_2,oil to oil for cooking demand,TWh,prespetcfcookdem
+coal for cooking,coal for cooking demand,TWh,prescmscfcook
+coal for cooking_2,coal to coal for cooking demand,TWh,prescmscfcookdem
+solid biomass for cooking,solid biomass for cooking demand,TWh,presenccfcook
+solid biomass for cooking_2,solid biomass to solid biomass for cooking demand,TWh,presenccfcookdem
+H2 for cooking,hydrogen for cooking demand,TWh,preshydcfcook
+urban central heat losses,Heat network distribution losses,TWh,fza
+import biogas,Imported biomethane,TWh,procimpbgl
+import gas,Imported synthetic methane,TWh,procimpsyngas
+import bioliquids,Imported bioliquids to oil products,TWh,probioliqimp
+import oil,Imported synthetic oil,TWh,procimpsynoil
+gas production,Domestic natural gas production (modelled),TWh,prodomgazmod
+oil production,Domestic petroleum production (modelled),TWh,prodompetmod
+coal production,Domestic production of solid fossil fuels (modelled),TWh,prodomcmsmod
+import H2,Imported hydrogen (modelled),TWh,procimphydmod
+import NH3,Imported ammonia (modelled),TWh,procimpammmod
+import methanol,Imported methanol (modelled),TWh,procimpmetmod
+rural coal boiler,rural coal boiler,TWh,prescmscfrb
+rural coal boiler_2,Transformation losses rural coal boiler,TWh,losscb
+urban decentral coal boiler,urban decentral coal boiler,TWh,prescmscfudb
+urban decentral coal boiler_2,Transformation losses urban decentral coal boiler,TWh,losscbb
+oil refining_3,Gas for oil refining,TWh,gazoilref
+oil refining_4,Electricity for oil refining,TWh,elcoilref
+oil refining_5,Heat for oil refining,TWh,vapoilref
+oil refining_6,Heat for oil refining,TWh,vapoilref

@@ -26,6 +26,7 @@ land transport oil emissions,land transport oil emissions,MtCO2,emmoiltra
 shipping oil emissions,shipping oil emissions,MtCO2,emmoilwati
 Waste CHP CC,Waste CHP CC,MtCO2,emmewastestm
 shipping methanol emissions,shipping methanol emissions,MtCO2,emmmetwati
+shipping gas emissions,shipping gas emissions,MtCO2,emmgaswati
 LULUCF,LULUCF,MtCO2,emmluf
 fossil oil,fossil oil,MtCO2,emmfossoil
 net co2 emissions,net co2 emissions,MtCO2,emmnet
@@ -51,8 +52,12 @@ OCGT,OCGT emissions,MtCO2,emmocgt
 SMR,SMR emissions,MtCO2,emmsmrsm
 urban central solid biomass CHP CC,urban central solid biomass CHP,MtCO2,emmbmchpcc
 urban central solid biomass CHP CC_2,urban central solid biomass CHP,MtCO2,emmbmchpatmcc
+renewable waste CHP CC,renewable waste CHP CC,MtCO2,emmrwstcc
+renewable waste CHP CC_2,renewable waste CHP CC,MtCO2,emmrwstccstm
 DAC,DAC,MtCO2,emmdac
 co2 sequestration,co2 sequestration,MtCO2,emmseq
+CO2 pipeline export,CO2 pipeline export,MtCO2,emmco2exp
+CO2 pipeline import,CO2 pipeline import,MtCO2,emmco2imp
 Electrobiofuels,Electrobiofuels,MtCO2,emmefuel
 Electrobiofuels_2,Electrobiofuels emissions,MtCO2,emmefuelemm
 solid biomass solid biomass to gas,solid biomass solid biomass to gas,MtCO2,emmbmsng
@@ -79,3 +84,33 @@ unsustainable bioliquids,unsustainable bioliquids uptake,MtCO2,emmbioliqatm
 unsustainable bioliquids_2,unsustainable bioliquids,MtCO2,emmbioliq
 biomass-to-methanol,biomass-to-methanol uptake,MtCO2,emmbmmetatm
 biomass-to-methanol_2,biomass-to-methanol,MtCO2,emmbmmet
+land transport gas emissions,land transport gas emissions,MtCO2,emmgastra
+oil for industry emissions,oil for industry emissions,MtCO2,emmoilind
+gas for cooking emissions,gas for cooking emissions,MtCO2,emmgascook
+oil for cooking emissions,oil for cooking emissions,MtCO2,emmoilcook
+import biogas,import biogas uptake,MtCO2,emmimpbgl
+import bioliquids,import bioliquids uptake,MtCO2,emmimpbioliq
+import gas,import synthetic gas uptake,MtCO2,emmimpsyngas
+import oil,import synthetic oil uptake,MtCO2,emmimpsynoil
+fossil oil refinery,fossil oil burnt in refineries,MtCO2,emmfossoilref
+naphtha carbon,naphtha feedstock carbon,MtCO2,emmnaphtha
+naphtha carbon to waste CHP,naphtha carbon burned in waste CHPs,MtCO2,emmnaphwchp
+naphtha carbon in products,naphtha carbon kept in products,MtCO2,emmnaphprod
+gas feedstock carbon,gas feedstock carbon kept in products,MtCO2,emmgasfeed
+other emissions,other emissions to the atmosphere,MtCO2,emmother
+industry waste fuel emissions,industry waste fuel emissions,MtCO2,emmiwf
+industry waste fuel CC,industry waste fuel CC captured,MtCO2,emmiwfccst
+industry waste fuel CC residual,industry waste fuel CC residual,MtCO2,emmiwfcc
+biomass-to-methanol CC,biomass-to-methanol CC captured,MtCO2,emmbmmetccst
+biomass-to-methanol CC_2,biomass-to-methanol CC uptake (captured),MtCO2,emmbmmetccat
+biomass-to-methanol CC fuel,biomass-to-methanol CC fuel carbon,MtCO2,emmbmmetccf
+biomass-to-methanol CC fuel_2,biomass-to-methanol CC uptake (fuel),MtCO2,emmbmmetccfat
+biomass to liquid CC fuel,biomass to liquid CC fuel carbon,MtCO2,emmbmliqccf
+biomass to liquid CC fuel_2,biomass to liquid CC uptake (fuel),MtCO2,emmbmliqccfat
+coal for industry emissions,coal for industry emissions,MtCO2,emmcoalind
+coal for cooking emissions,coal for cooking emissions,MtCO2,emmcoalcook
+rural coal boiler,rural coal boiler,MtCO2,emmcoalrb
+urban decentral coal boiler,urban decentral coal boiler,MtCO2,emmcoaludb
+bio carbon in products,bio carbon in products,MtCO2,emmbioprod
+refinery gas,gas burnt in refineries,MtCO2,emmgasref
+fossil oil refinery_2,fossil oil burnt in refineries,MtCO2,emmfossoilref

@@ -85,6 +85,7 @@ from collections.abc import Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -105,7 +106,7 @@ logger = logging.getLogger(__name__)
 SE_TO_FE_CARRIERS: tuple[str, ...] = ("vap", "elc", "gaz", "hyd", "bev")
 
 #: Carriers delivered from a primary energy straight to final use.
-PE_TO_FE_CARRIERS: tuple[str, ...] = ("pac", "enc", "cms")
+PE_TO_FE_CARRIERS: tuple[str, ...] = ("pac", "enc", "cms", "sth")
 
 #: Renewable injections into the gas grid, subtracted to obtain fossil gas.
 GAS_GRID_RENEWABLE: tuple[tuple[str, str, str], ...] = (
@@ -114,6 +115,9 @@ GAS_GRID_RENEWABLE: tuple[tuple[str, str, str], ...] = (
     ("enc_pe", "gaz_se", ""),
     ("enc_pe", "gaz_se", "cc"),
     ("hyd_se", "gaz_se", ""),
+    # imported biomethane and synthetic methane (PyPSA-Eur-CANEU import limits)
+    ("imp", "gaz_se", "bio"),
+    ("imp", "gaz_se", "syn"),
 )
 
 #: Primary energies whose supply is by definition domestic.
@@ -126,10 +130,15 @@ DOMESTIC_CARRIERS: tuple[str, ...] = (
     "bgl",
     "win",
     "wst",
+    # renewable waste (PyPSA-Eur-CANEU `patex.renewable_waste`): a domestic resource
+    "wst_ren",
+    # district solar thermal (`urban central solar thermal`)
+    "sth",
 )
 
 #: Primary energies whose supply is by definition imported.
-IMPORTED_CARRIERS: tuple[str, ...] = ("cms", "ura")
+# "oth": bioliquids bought as such (PyPSA-Eur `unsustainable bioliquids`, no location).
+IMPORTED_CARRIERS: tuple[str, ...] = ("cms", "ura", "oth")
 
 #: Secondary carriers balanced against the rest of the system by trade.
 TRADED_SE_CARRIERS: tuple[str, ...] = ("elc", "hyd")
@@ -137,6 +146,16 @@ TRADED_SE_CARRIERS: tuple[str, ...] = ("elc", "hyd")
 #: Taxonomy types that are transformation nodes.  After graph closure, inflow
 #: must equal outflow.  Sources (``prod``, ``imp``), sinks (demand sectors,
 #: ``per``, ``exp``) and GHG nodes are exempt — they are meant to be open.
+#: Carbon-graph nodes that carry carbon through (what enters leaves): checked like
+#: the energy nodes (2026-11-10; the oil node was short on NWE 2040 and no
+#: check looked at the carbon graph). Sources (fossil fuels, atmosphere uptake,
+#: industrial processes) and sinks (net emissions, sequestration, products) are not.
+CARBON_BALANCE_NODES: tuple[str, ...] = (
+    "oil_ghg", "gas_ghg", "met_ghg", "hvc_ghg", "pro_ghg", "wst_ghg",
+    # captured CO2: sequestration and pipeline trade are measured, not closed
+    "stm",
+)
+
 BALANCE_NODE_TYPES: tuple[str, ...] = (
     "PRIMARY_ENERGIES",
     "SECONDARY_ENERGIES",
@@ -201,12 +220,31 @@ NUCLEAR_PRIMARY_ELECTRICAL = frozenset(
 
 #: GHG nodes that represent a *removal*; their bar is drawn below the axis.
 GHG_REMOVALS: tuple[str, ...] = (
+    # carbon-neutral imports (PyPSA-Eur imports, PyPSA-Eur-CANEU bio imports): their
+    # combustion is booked in the using sector, the CO2 taken up abroad here
+    "cni_ghg",
     "lufnes_ghg",
     "blg_ghg",
     "dac_ghg",
     "blq_ghg",
     "bmc_ghg",
 )
+
+#: Credit rows of the biogenic carbon taken up (removed by :attr:`Indicators.ghg_sector_net`).
+BIO_CREDITS: tuple[str, ...] = ("bmc_ghg", "blg_ghg", "blq_ghg")
+#: GHG-attribution targets of biomass burnt directly by a sector.
+BIO_DIRECT: tuple[str, ...] = ("bm_ghg", "bmc_ghg")
+#: (sector, target) edges on a pool code that do not burn the pool's fuel: plastics at
+#: end of life (naphtha feedstock carbon); like feedstock in ``co2_by_sector.py``.
+NOT_POOL_BURNERS: frozenset[tuple[str, str]] = frozenset({("ens_ghg", "pet_pe")})
+#: Pooled fuel (GHG-attribution target) -> (carbon Sankey fuel node, bio sources into it).
+BIO_POOLS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "gaz_pe": ("gas_ghg", ("blg_ghg", "bm_ghg")),
+    "pet_pe": ("oil_ghg", ("bm_ghg",)),
+    "oth_pe": ("met_ghg", ("bm_ghg",)),
+}
+#: Row of the biogenic carbon taken up and not re-emitted in the region.
+BIO_NET_REMOVAL = "bnr_ghg"
 
 #: Columns of ``biomass_potentials_s_*.csv`` that make up solid biomass.
 #: négaWatt read only the first; pypsa-wal added the second when its model
@@ -228,6 +266,14 @@ IMPORT_FLOWS: tuple[tuple[str, str, str], ...] = (
     ("imp", "met_fe", ""),
     ("ura_pe", "elc_se", "thm"),
     ("imp", "cms_pe", ""),
+    ("imp", "oth_pe", ""),
+    # a country's draw on the EU-wide pools (EU_POOL_CARRIERS)
+    ("eupi", "pet_fe", ""),
+    ("eupi", "pet_pe", ""),
+    ("eupi", "met_fe", ""),
+    ("eupi", "cms_pe", ""),
+    ("eupi", "ura_pe", ""),
+    ("eupi", "enc_pe", ""),
 )
 
 #: Flows reported as domestic production in the per-node trade summary.
@@ -244,6 +290,8 @@ EXPORT_FLOWS: tuple[tuple[str, str, str], ...] = (
     ("met_fe", "exp", ""),
     ("amm_fe", "exp", ""),
     ("gaz_se", "exp", ""),
+    ("pet_fe", "eupe", ""),
+    ("met_fe", "eupe", ""),
 )
 
 
@@ -270,6 +318,19 @@ class _CarrierMix:
     other: tuple[str, ...] = ()
 
 
+#: Multi-input conversions drawn as process nodes: node -> its main-input edge
+#: (bus0 of the link), derived when the graph is closed.
+PROCESS_NODES: dict[str, FlowKey] = {
+    "mtn": ("hyd_se", "mtn", ""),  # methanolisation: H2 (main) + electricity
+    "hbn": ("elc_se", "hbn", ""),  # Haber-Bosch: electricity (main) + H2
+    "ebf": ("enc_pe", "ebf", ""),  # electrobiofuels: solid biomass (main) + H2
+    # industry with carbon capture: fuel (main) + electricity for the capture; the
+    # link's losses leave the process node (2026-11-18: the electricity was unmapped
+    # and the biomass losses had no edge)
+    "bic": ("enc_pe", "bic", ""),
+    "gic": ("gaz_se", "gic", ""),
+}
+
 #: The renewable share of each final carrier.  The first five reproduce the
 #: legacy denominators exactly; the last four had none worth reproducing.
 RENEWABLE_SHARES: tuple[_CarrierMix, ...] = (
@@ -288,7 +349,7 @@ RENEWABLE_SHARES: tuple[_CarrierMix, ...] = (
     _CarrierMix(
         "pet_fe",
         ("pet_fe", "lqf_se"),
-        renewable=("enc_pe", "hyd_se"),
+        renewable=("enc_pe", "hyd_se", "ebf", "oth_pe"),
         other=("pet_pe",),
     ),
     _CarrierMix(
@@ -305,8 +366,9 @@ RENEWABLE_SHARES: tuple[_CarrierMix, ...] = (
     ),
     _CarrierMix("enc_fe", ("enc_fe",), renewable=("enc_pe",)),
     _CarrierMix("pac_fe", ("pac_fe",), renewable=("pac_pe",)),
-    _CarrierMix("amm_fe", ("amm_fe",), renewable=("elc_se", "hyd_se", "imp")),
-    _CarrierMix("met_fe", ("met_fe",), renewable=("elc_se", "hyd_se", "imp")),
+    _CarrierMix("amm_fe", ("amm_fe",), renewable=("elc_se", "hyd_se", "imp", "hbn")),
+    _CarrierMix("met_fe", ("met_fe",),
+               renewable=("elc_se", "hyd_se", "imp", "eupi", "mtn", "enc_pe")),
 )
 
 
@@ -351,6 +413,24 @@ def column(frame: pd.DataFrame, key: FlowKey | str) -> pd.Series:
     if isinstance(value, pd.DataFrame):  # cannot happen post-FIX 6; belt and braces
         value = value.sum(axis=1)
     return pd.to_numeric(value, errors="coerce").fillna(0.0).astype(float)
+
+
+#: Inputs of the oil refining process node that are not crude (PyPSA-Eur-CANEU
+#: `patex.refinery_own_use`: gas, electricity, heat). ``pet_pe`` is a primary node whose
+#: supply is computed from its outflows; its losses edge includes these inputs, so they
+#: are taken off that supply (otherwise the node gets them twice, 2026-12-22).
+REFINERY_INPUTS: tuple[tuple[str, str, str], ...] = (
+    ("gaz_se", "pet_pe", ""),
+    ("elc_se", "pet_pe", ""),
+    ("vap_se", "pet_pe", ""),
+)
+
+
+def _refinery_inputs(frame: pd.DataFrame) -> pd.Series:
+    total = _zeros(frame.index)
+    for key in REFINERY_INPUTS:
+        total = total + column(frame, key)
+    return total
 
 
 def sum_by(
@@ -450,6 +530,7 @@ def graph_imbalances(
     *,
     atol: float = 0.05,
     rtol: float = 0.02,
+    codes: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Transformation nodes whose annual inflow does not equal outflow.
 
@@ -465,8 +546,10 @@ def graph_imbalances(
     columns = ["node", "year", "incoming", "outgoing", "gap"]
     if flows is None or flows.empty:
         return pd.DataFrame(columns=columns)
-    types = taxonomy.nodes["Type"]
-    codes = [c for c in types.index if types.get(c) in BALANCE_NODE_TYPES]
+    if codes is None:
+        types = taxonomy.nodes["Type"]
+        codes = [c for c in types.index if types.get(c) in BALANCE_NODE_TYPES]
+    codes = list(codes)
     incoming = sum_by(flows, where="Target", nodes=codes, by="Target")
     outgoing = sum_by(flows, where="Source", nodes=codes, by="Source")
     rows: list[dict] = []
@@ -528,11 +611,16 @@ def collected_imbalances(ctx) -> pd.DataFrame:
     )
 
 
-def _warn_imbalances(ctx, node: str, flows: pd.DataFrame) -> None:
-    """Log unbalanced Sankey nodes; never raises (the report still renders)."""
-    imb = graph_imbalances(flows, ctx.taxonomy)
+def _warn_imbalances(ctx, node: str, flows: pd.DataFrame, *, carbon: bool = False) -> None:
+    """Log unbalanced Sankey nodes; never raises (the report still renders).
+
+    ``carbon``: the carbon graph (nodes :data:`CARBON_BALANCE_NODES`, MtCO2),
+    filed under ``"<node> (carbon)"``."""
+    imb = graph_imbalances(flows, ctx.taxonomy,
+                           codes=CARBON_BALANCE_NODES if carbon else None)
     if hasattr(ctx, "_files"):
-        ctx._files.setdefault(IMBALANCE_CACHE_KEY, {})[str(node)] = imb
+        key = f"{node} (carbon)" if carbon else str(node)
+        ctx._files.setdefault(IMBALANCE_CACHE_KEY, {})[key] = imb
     if imb.empty:
         return
     parts = [
@@ -541,10 +629,12 @@ def _warn_imbalances(ctx, node: str, flows: pd.DataFrame) -> None:
     ]
     extra = " ..." if len(parts) > 12 else ""
     logger.warning(
-        "energy Sankey for %s: %d unbalanced transformation node-year(s) "
-        "(outgoing − incoming, TWh): %s%s",
+        "%s Sankey for %s: %d unbalanced transformation node-year(s) "
+        "(outgoing − incoming, %s): %s%s",
+        "carbon" if carbon else "energy",
         node,
         len(parts),
+        "MtCO2" if carbon else "TWh",
         "; ".join(parts[:12]),
         extra,
     )
@@ -769,9 +859,13 @@ def biomass_potential(ctx, node: str, years: Sequence[int]) -> pd.Series | None:
     clusters = ctx.config.model.clusters
     values: dict[int, float] = {}
     for year in years:
-        raw = ctx.read_csv(
-            f"biomass_potentials_s_{clusters}_{year}.csv", base="resources", index_col=0
-        )
+        # Legacy name, then current PyPSA-Eur (no cluster wildcard).
+        for name in (f"biomass_potentials_s_{clusters}_{year}.csv", f"biomass_potentials_{year}.csv"):
+            if (Path(ctx.resources_dir) / name).exists():
+                raw = ctx.read_csv(name, base="resources", index_col=0)
+                break
+        else:
+            raw = None
         if raw is None:
             continue
         available = [c for c in BIOMASS_POTENTIAL_COLUMNS if c in raw.columns]
@@ -832,6 +926,269 @@ def year_weights(ctx, years: Sequence[int]) -> pd.Series:
 # ---------------------------------------------------------------------------
 
 
+#: Carriers on one EU-wide bus in PyPSA-Eur(-CANEU). A country does not trade them with
+#: its neighbours: what it makes beyond its own use goes to the EU pool, what it uses
+#: beyond its own production comes from it (nodes ``eupi`` / ``eupe``). Imports from
+#: outside the study region appear only on the study-wide Sankey.
+EU_POOL_CARRIERS: tuple[str, ...] = ("pet", "met", "cms", "ura")
+
+
+#: Pipelines whose cross-border flows are the node's trade in that carrier.
+GAS_PIPELINES: tuple[str, ...] = ("gas pipeline", "gas pipeline new")
+H2_PIPELINES: tuple[str, ...] = ("H2 pipeline", "H2 pipeline retrofitted", "H2 pipeline (Kernnetz)")
+
+
+def _has_networks(ctx) -> bool:
+    return bool(getattr(ctx, "networks", None))
+
+
+def _measured_link_trade(ctx, node: str, years, carriers: Sequence[str]):
+    """(imports, exports) of ``node`` over the border links of ``carriers``, TWh/year,
+    read on the model: per snapshot, the node's net outflow over the links with one end
+    inside (port 0 flow), split into its positive (export) and negative (import) parts.
+    ``None`` without networks; zero for the study-wide aggregate."""
+    if not _has_networks(ctx):
+        return None
+    locations = (
+        ctx.locations_for(node)
+        if hasattr(ctx, "locations_for")
+        else (None if ctx.is_aggregate(node) else [node])
+    )
+    imports, exports = _zeros(years), _zeros(years)
+    if locations is None:
+        return imports, exports
+    for year in years:
+        try:
+            n = ctx.networks[int(year)]
+        except Exception:  # noqa: BLE001 - a missing horizon is not fatal
+            continue
+        links = n.links[n.links["carrier"].isin(carriers)]
+        if links.empty or "p0" not in n.links_t:
+            continue
+        location = n.buses["location"]
+        in0 = links["bus0"].map(location).isin(locations)
+        in1 = links["bus1"].map(location).isin(locations)
+        p0 = n.links_t.p0
+        outflow = (p0.reindex(columns=links.index[in0 & ~in1]).fillna(0.0).sum(axis=1)
+                   - p0.reindex(columns=links.index[~in0 & in1]).fillna(0.0).sum(axis=1))
+        weights = n.snapshot_weightings.generators
+        exports.loc[year] = float((outflow.clip(lower=0.0) * weights).sum()) / 1e6
+        imports.loc[year] = float(((-outflow).clip(lower=0.0) * weights).sum()) / 1e6
+    return imports, exports
+
+
+#: Heat buses without a network, shared by the buildings and other sectors' loads.
+DECENTRAL_HEAT_BUSES: tuple[str, ...] = ("rural heat", "urban decentral heat")
+
+#: Non-building heat loads PyPSA-Eur attaches to those buses, and their sector node:
+#: agriculture heat always on the rural bus; low-temperature heat for industry on the
+#: urban decentral bus where a node has no district heating (prepare_sector_network).
+DECENTRAL_HEAT_SECTOR_LOADS: dict[str, str] = {
+    "low-temperature heat for industry": "ind",
+    "agriculture heat": "agr",
+}
+
+#: Final-energy node of the input feeding a decentral heating technology.
+_HEAT_INPUT_FE: dict[str, str] = {
+    "low voltage": "elc_fe", "AC": "elc_fe", "gas": "gaz_fe", "solid biomass": "enc_fe",
+    "oil": "pet_fe", "H2": "hyd_fe", "ambient": "pac_fe", "solar thermal": "sth_fe",
+    "coal": "cms_fe",
+}
+
+#: ``fe -> res`` edge types that are not heat (base electricity of the buildings).
+_RES_NOT_HEAT_TYPES: frozenset[str] = frozenset({"elc", "ter"})
+
+#: Sankey node of the heat delivered to the decentral heat buses (buildings without
+#: district heating, agriculture, low-temperature heat of industry without a network).
+DECENTRAL_HEAT_NODE = "dch"
+
+
+def _res_heat_columns(flows: pd.DataFrame, fuel: str) -> list:
+    """The ``fuel -> res`` edges that can carry building heat (not base electricity)."""
+    return [c for c in flows.columns
+            if c[0] == fuel and c[1] == "res" and c[2] not in _RES_NOT_HEAT_TYPES]
+
+
+def _take_from(flows: pd.DataFrame, columns: list, amount: pd.Series, years) -> pd.Series:
+    """Subtract ``amount`` from ``columns`` pro rata of their values; return the shortfall."""
+    total = sum((flows[c] for c in columns), _zeros(years))
+    taken = amount.clip(upper=total.clip(lower=0.0))
+    factor = (1 - taken / total.where(total > 0)).fillna(1.0).clip(lower=0.0)
+    for c in columns:
+        flows[c] = flows[c] * factor
+    return amount - taken
+
+
+def _decentral_heat_reallocation(ctx, node: str, years):
+    """Share of the decentral heat buses' supply that serves industry and agriculture.
+
+    On a ``rural heat`` or ``urban decentral heat`` bus the heat is fungible: every load
+    gets the bus's supply mix in proportion to its annual energy. The supply mix is the
+    heat each technology delivers to the bus, read on the model, per input: heat pumps
+    split into electricity (port 1) and ambient heat (delivered - electricity), boilers
+    and resistive heaters on their fuel, solar thermal on its generator; storage
+    (water tanks) and vents are not supply. That is the convention of the residential
+    edges (each fuel's edge carries the heat it delivers).
+
+    Returns ``(moves, lt_heat, agri_heat)``: ``moves[(fe, sector)]`` TWh/year to move
+    from ``fe -> res`` to ``fe -> sector``; ``lt_heat`` the low-temperature industry
+    heat on decentral buses (drawn as district heat by the code table); ``agri_heat``
+    the agriculture heat (drawn as ambient heat by the code table). ``None`` without
+    networks.
+    """
+    if not _has_networks(ctx):
+        return None
+    locations = (
+        ctx.locations_for(node)
+        if hasattr(ctx, "locations_for")
+        else (None if ctx.is_aggregate(node) else [node])
+    )
+    moves: dict[tuple[str, str], pd.Series] = {}
+    lt_heat, agri_heat = _zeros(years), _zeros(years)
+    #: heat delivered to the decentral buses per final-energy input, and their loads
+    #: per sector (``res`` = the buildings' loads), for the Sankey's heat node
+    supply_fe: dict[str, pd.Series] = {}
+    loads_by_sector: dict[str, pd.Series] = {s: _zeros(years) for s in ("res", "ind", "agr")}
+    for year in years:
+        try:
+            n = ctx.networks[int(year)]
+        except Exception:  # noqa: BLE001
+            continue
+        w = n.snapshot_weightings.generators
+        buses = n.buses[n.buses["carrier"].isin(DECENTRAL_HEAT_BUSES)]
+        if locations is not None:
+            buses = buses[buses["location"].isin(locations)]
+        if buses.empty:
+            continue
+        loads = n.loads[n.loads["bus"].isin(buses.index)]
+        if "p" in n.loads_t and not n.loads_t.p.empty:
+            load_e = n.loads_t.p.reindex(columns=loads.index).fillna(0.0).mul(w, axis=0).sum()
+        else:
+            load_e = n.loads_t.p_set.reindex(columns=loads.index).fillna(0.0).mul(
+                w, axis=0).sum()
+        load_e = load_e / 1e6
+        totals = {f"p{p}": n.links_t[f"p{p}"].mul(w, axis=0).sum() / 1e6
+                  for p in range(5) if f"p{p}" in n.links_t and not n.links_t[f"p{p}"].empty}
+        gen_e = n.generators_t.p.mul(w, axis=0).sum() / 1e6
+        for bus in buses.index:
+            here = loads[loads["bus"] == bus]
+            total_load = float(load_e.reindex(here.index).sum())
+            sector_load = {
+                sector: float(load_e.reindex(here.index[here["carrier"] == carrier]).sum())
+                for carrier, sector in DECENTRAL_HEAT_SECTOR_LOADS.items()
+            }
+            lt_heat.loc[year] += sector_load["ind"]
+            agri_heat.loc[year] += sector_load["agr"]
+            for sector, value in sector_load.items():
+                loads_by_sector[sector].loc[year] += value
+            loads_by_sector["res"].loc[year] += total_load - sum(sector_load.values())
+            supply: dict[str, float] = {}
+            for port in range(5):
+                col = f"bus{port}"
+                if col not in n.links or f"p{port}" not in totals:
+                    continue
+                at_bus = n.links.index[n.links[col] == bus]
+                for name in at_bus:
+                    carrier = n.links.at[name, "carrier"]
+                    if "water tanks" in carrier:
+                        continue
+                    delivered = -float(totals[f"p{port}"].get(name, 0.0))
+                    if delivered <= 0:
+                        continue
+                    inputs = {}
+                    for q in range(5):
+                        bq = n.links.at[name, f"bus{q}"] if f"bus{q}" in n.links else ""
+                        if q == port or not isinstance(bq, str) or not bq:
+                            continue
+                        value = float(totals.get(f"p{q}", pd.Series(dtype=float)).get(name, 0.0))
+                        kind = n.buses.at[bq, "carrier"]
+                        if value > 0 and "co2" not in kind:
+                            inputs[kind] = inputs.get(kind, 0.0) + value
+                    if "heat pump" in carrier:
+                        electricity = sum(v for k, v in inputs.items() if k in ("low voltage", "AC"))
+                        parts = {"low voltage": electricity, "ambient": delivered - electricity}
+                    elif inputs:
+                        main = max(inputs, key=inputs.get)
+                        parts = {main: delivered}
+                    else:
+                        continue
+                    for kind, value in parts.items():
+                        supply[kind] = supply.get(kind, 0.0) + value
+            solar = n.generators.index[(n.generators["bus"] == bus)
+                                       & n.generators["carrier"].str.contains("solar thermal")]
+            if len(solar):
+                supply["solar thermal"] = supply.get("solar thermal", 0.0) + float(
+                    gen_e.reindex(solar).sum())
+            for kind, heat in supply.items():
+                fe = _HEAT_INPUT_FE.get(kind)
+                if fe is not None:
+                    supply_fe.setdefault(fe, _zeros(years))
+                    supply_fe[fe].loc[year] += heat
+            if total_load <= 0 or not any(v > 0 for v in sector_load.values()):
+                continue
+            for sector, value in sector_load.items():
+                share = value / total_load
+                if share <= 0:
+                    continue
+                for kind, heat in supply.items():
+                    fe = _HEAT_INPUT_FE.get(kind)
+                    if fe is None:
+                        logger.warning("decentral heat input %r not mapped; left in res", kind)
+                        continue
+                    key = (fe, sector)
+                    if key not in moves:
+                        moves[key] = _zeros(years)
+                    moves[key].loc[year] += share * heat
+    if not hasattr(ctx, "_files"):
+        ctx._files = {}
+    ctx._files[("decentral_heat", str(node))] = (supply_fe, loads_by_sector, moves)
+    return moves, lt_heat, agri_heat
+
+
+def _gas_intensity(ctx, years) -> pd.Series:
+    """Carbon content of gas as the network burns it [tCO2/MWh = MtCO2/TWh]."""
+    from .extract.emissions import _DEFAULT_INTENSITY, network_fuel_intensity
+
+    default = ctx.cost("gas", "CO2 intensity",
+                       default=_DEFAULT_INTENSITY[("gas", "CO2 intensity")])
+    out = pd.Series(default, index=years, dtype=float)
+    for year in years:
+        try:
+            value = network_fuel_intensity(ctx, ctx.networks[int(year)], int(year), "gas")
+        except Exception:  # noqa: BLE001
+            value = None
+        if value is not None:
+            out.loc[year] = value
+    return out
+
+
+def _measured_generation(ctx, node: str, years, carriers: Sequence[str]) -> pd.Series | None:
+    """Annual output (TWh) of the node's generators of ``carriers``, read on the model;
+    ``None`` without networks."""
+    if not hasattr(ctx, "networks"):
+        return None
+    locations = (
+        ctx.locations_for(node)
+        if hasattr(ctx, "locations_for")
+        else (None if ctx.is_aggregate(node) else [node])
+    )
+    out = _zeros(years)
+    for year in years:
+        try:
+            n = ctx.networks[int(year)]
+        except Exception:  # noqa: BLE001 - a missing horizon is not fatal
+            continue
+        gens = n.generators[n.generators["carrier"].isin(carriers)]
+        if locations is not None:
+            gens = gens[gens["bus"].map(n.buses["location"]).isin(locations)]
+        if gens.empty:
+            continue
+        weights = n.snapshot_weightings.generators
+        p = n.generators_t.p.reindex(columns=gens.index).fillna(0.0)
+        out.loc[year] = float(p.mul(weights, axis=0).sum().sum()) / 1e6
+    return out
+
+
 def _measured_electricity_trade(ctx, node: str, years) -> tuple[pd.Series, pd.Series] | None:
     """Real cross-border electricity for ``node``, TWh/year, or ``None``.
 
@@ -875,6 +1232,123 @@ def _measured_electricity_trade(ctx, node: str, years) -> tuple[pd.Series, pd.Se
     return (imports, exports) if seen else None
 
 
+def _pooled_oil_factor(ctx, years) -> pd.Series | None:
+    """Fossil primary oil per TWh drawn from the EU oil pool, per year, or ``None``.
+
+    The study-wide crude (every outflow of ``pet_pe``: refined into liquid fuels
+    and the refinery losses) over the sum of the model nodes' draws on the pool
+    (``eupi -> pet_fe``). A region's primary oil is its draw times this factor, so
+    the regions that partition the system add up to the study-wide crude.
+    """
+    key = ("_pooled_oil_factor",)
+    files = getattr(ctx, "_files", {})
+    if key in files:
+        cached = files[key]
+        return None if cached is None else cached.reindex(years).fillna(0.0)
+    nodes = getattr(ctx, "nodes", None)
+    code = getattr(nodes, "aggregate_code", None)
+    real = list(getattr(nodes, "real_codes", []) or [])
+    result = None
+    if not code or not real:
+        logger.warning("no study-wide node: regional primary energy keeps no pooled oil")
+    else:
+        study = for_node(ctx, code)
+        if study is not None:
+            crude = sum_by(study.flows, where="Source", nodes=["pet_pe"], by="Source").get(
+                "pet_pe", _zeros(study.flows.index)) - _refinery_inputs(study.flows)
+            drawn = _zeros(study.flows.index)
+            for real_code in real:
+                data = for_node(ctx, real_code)
+                if data is not None:
+                    drawn = drawn + column(data.flows, ("eupi", "pet_fe", "")).reindex(
+                        drawn.index).fillna(0.0)
+            result = (crude / drawn.where(drawn > 0)).fillna(0.0)
+    files[key] = result
+    return None if result is None else result.reindex(years).fillna(0.0)
+
+
+#: Pipelines whose port 2 draws compression electricity at the sending end.
+PIPELINE_CARRIERS: tuple[str, ...] = (
+    "H2 pipeline", "H2 pipeline retrofitted", "H2 pipeline (Kernnetz)",
+    "gas pipeline", "gas pipeline new", "CO2 pipeline",
+)
+
+
+def _pipeline_compression(ctx, node: str, years) -> pd.Series | None:
+    """Electricity drawn by pipelines whose port 2 is in ``node``, TWh/year."""
+    if not _has_networks(ctx):
+        return None
+    locations = ctx.locations_for(node) if hasattr(ctx, "locations_for") else None
+    out = _zeros(years)
+    seen = False
+    for year in years:
+        try:
+            n = ctx.networks[int(year)]
+        except Exception:  # noqa: BLE001 - a missing horizon is not fatal
+            continue
+        links = n.links[n.links["carrier"].isin(PIPELINE_CARRIERS)]
+        seen = True
+        if links.empty or "bus2" not in links or "p2" not in n.links_t or n.links_t.p2.empty:
+            continue
+        bus2 = links["bus2"].fillna("")
+        links = links[bus2 != ""]
+        if locations is not None:
+            links = links[links["bus2"].map(n.buses["location"]).isin(locations)]
+        if links.empty:
+            continue
+        p2 = n.links_t.p2.reindex(columns=links.index, fill_value=0.0)
+        weights = n.snapshot_weightings.generators
+        out.loc[year] = float(p2.mul(weights, axis=0).sum().sum()) / 1e6
+    return out.clip(lower=0.0) if seen else None
+
+
+def _line_losses(ctx, node: str, years) -> pd.Series | None:
+    """Losses of the AC lines with both ends in ``node``, TWh/year, or ``None``."""
+    if not _has_networks(ctx):
+        return None
+    locations = ctx.locations_for(node) if hasattr(ctx, "locations_for") else None
+    out = _zeros(years)
+    seen = False
+    for year in years:
+        try:
+            n = ctx.networks[int(year)]
+        except Exception:  # noqa: BLE001 - a missing horizon is not fatal
+            continue
+        lines = n.lines
+        if lines.empty or n.lines_t.p0.empty:
+            continue
+        if locations is not None:
+            where = n.buses["location"]
+            inside = lines.bus0.map(where).isin(locations) & lines.bus1.map(where).isin(locations)
+            lines = lines.loc[inside]
+        if lines.empty:
+            seen = True
+            continue
+        p0 = n.lines_t.p0.reindex(columns=lines.index, fill_value=0.0)
+        p1 = n.lines_t.p1.reindex(columns=lines.index, fill_value=0.0)
+        weights = n.snapshot_weightings.generators
+        out.loc[year] = float((p0 + p1).mul(weights, axis=0).sum().sum()) / 1e6
+        seen = True
+    return out.clip(lower=0.0) if seen else None
+
+
+def _close_process_nodes(flows: pd.DataFrame) -> pd.DataFrame:
+    """Set the main input of every process node in ``flows`` (in place).
+
+    A link with several energy inputs is drawn inputs -> process -> outputs.  The
+    extraction reports its outputs, losses and secondary inputs; the main input
+    (bus0) is what the outputs need beyond the secondary inputs.
+    """
+    years = flows.index
+    for process, main_input in PROCESS_NODES.items():
+        outgoing = [key for key in flows.columns if key[0] == process]
+        incoming = [key for key in flows.columns if key[1] == process and key != main_input]
+        flows[main_input] = sum(
+            (column(flows, key) for key in outgoing), _zeros(years)
+        ) - sum((column(flows, key) for key in incoming), _zeros(years))
+    return flows
+
+
 def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
     """Derive the flows the model does not report directly.
 
@@ -900,9 +1374,31 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
     # what leaves `pac_fe`.  Run afterwards — as it was until 2026-09-07 — it
     # shrinks the outflow after the inflow has been fixed, leaving `pac_fe`
     # short by exactly the agricultural heat (BEWAL: 0.147 TWh, every horizon).
-    flows[("pac_fe", "res", "gr")] = column(flows, ("pac_fe", "res", "gr")) - column(
-        flows, ("pac_fe", "agr", "")
-    )
+    realloc = _decentral_heat_reallocation(ctx, node, years)
+    if realloc is None:
+        flows[("pac_fe", "res", "gr")] = column(flows, ("pac_fe", "res", "gr")) - column(
+            flows, ("pac_fe", "agr", "")
+        )
+    else:
+        # Read on the model instead (2026-11-18): the decentral heat buses' supply mix
+        # shared out pro rata of their loads (see _decentral_heat_reallocation). The
+        # code table drew agriculture heat as ambient heat and low-temperature
+        # industry heat on decentral buses as district heat (SE01: district heat with
+        # no supply).
+        moves, lt_heat, agri_heat = realloc
+        flows[("vap_fe", "ind", "")] = column(flows, ("vap_fe", "ind", "")) - lt_heat
+        flows[("pac_fe", "agr", "")] = column(flows, ("pac_fe", "agr", "")) - agri_heat
+        for (fuel, sector), amount in moves.items():
+            # heat edges only: the buildings' base electricity is not heat (it was
+            # scaled down with them until 2026-12-03)
+            short = _take_from(flows, _res_heat_columns(flows, fuel), amount, years)
+            if (short > 1e-6).any():
+                logger.warning("%s: decentral %s heat for %s above the %s -> res edges",
+                               node, fuel, sector, fuel)
+            flows[(fuel, sector, "")] = column(flows, (fuel, sector, "")) + amount
+
+    # -- 0b. multi-input conversions as process nodes ---------------------
+    _close_process_nodes(flows)
 
     # -- 1. deliveries from the networks to final use ----------------------
     fec = fe_consumption()
@@ -913,11 +1409,27 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
     demand = fec.get("pet_fe", _zeros(years))
     fischer = column(flows, ("hyd_se", "pet_fe", ""))
     biomass_liquid = column(flows, ("enc_pe", "pet_fe", ""))
-    electro_biofuel = column(flows, ("enc_pe", "pet_fe", "bio"))
-    synthetic = fischer + biomass_liquid + electro_biofuel
-    flows[("pet_pe", "pet_fe", "")] = (demand - synthetic).where(
-        demand > synthetic, fischer - biomass_liquid - demand
-    )
+    electro_biofuel = column(flows, ("ebf", "pet_fe", "bio"))
+    # Bioliquids supplied as such (PyPSA-Eur ``unsustainable bioliquids``): not fossil.
+    bioliquids = column(flows, ("oth_pe", "pet_fe", ""))
+    # Imported bioliquids and synthetic oil (PyPSA-Eur-CANEU import limits).
+    imported = column(flows, ("oth_pe", "pet_fe", "imp")) + column(flows, ("imp", "pet_fe", "syn"))
+    synthetic = fischer + biomass_liquid + electro_biofuel + bioliquids + imported
+    # Oil is one EU-level pool: a node making more liquid fuel than it uses
+    # (e.g. electrobiofuels) exports the surplus instead of a negative fossil
+    # flow. The original wrote ``fischer - biomass_liquid - demand`` there.
+    if aggregate:
+        # The refineries' output is read on the model (entry "oil refining"); the
+        # remainder only for networks without a refinery link.
+        if not (_has_networks(ctx) and column(flows, ("pet_pe", "pet_fe", "")).abs().sum() > 0):
+            flows[("pet_pe", "pet_fe", "")] = (demand - synthetic).clip(lower=0)
+    else:
+        # A country draws oil products from the EU pool: local liquid-fuel production
+        # serves local use first; the shortfall comes from the pool, the surplus goes
+        # to it. Its fossil / synthetic split is not in the model (one EU bus).
+        flows[("pet_pe", "pet_fe", "")] = _zeros(years)
+        flows[("eupi", "pet_fe", "")] = (demand - synthetic).clip(lower=0)
+        flows[("pet_fe", "eupe", "")] = (synthetic - demand).clip(lower=0)
 
     base_year = ctx.config.model.base_year
     if base_year is not None and base_year in years:
@@ -925,6 +1437,9 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
         # fuels, so all of its liquid demand is fossil.  The legacy code
         # hardcoded this for 2020; pypsa-wal dropped it with its base year.
         flows.loc[base_year, ("pet_pe", "pet_fe", "")] = demand.loc[base_year]
+        if not aggregate:
+            for key in (("eupi", "pet_fe", ""), ("pet_fe", "eupe", "")):
+                flows.loc[base_year, key] = 0.0
 
     # NB: the pypsa-wal fork subtracts the electricity distribution losses
     # (``elc_se -> per`` type ``dis``) from the residential electricity demand
@@ -946,50 +1461,118 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
     renewable_gas = sum(
         (column(flows, key).clip(lower=0) for key in GAS_GRID_RENEWABLE), _zeros(years)
     )
-    flows[("gaz_pe", "gaz_se", "")] = se_consumption.get("gaz_se", _zeros(years)) - renewable_gas
+    if _has_networks(ctx):
+        # the node's gas supply generators, read on the model: natural gas from
+        # outside the region (entry "fossil gas") and domestic production
+        flows[("gaz_pe", "gaz_se", "")] = (
+            column(flows, ("imp", "gaz_pe", ""))
+            + column(flows, ("prod", "gaz_pe", "mod"))
+        )
+    else:
+        flows[("gaz_pe", "gaz_se", "")] = (
+            se_consumption.get("gaz_se", _zeros(years)) - renewable_gas)
 
     # -- 5. nuclear thermal losses from the reactor efficiency -------------
     efficiency = ctx.cost("nuclear", "efficiency", default=float("nan"))
-    if efficiency and np.isfinite(efficiency) and efficiency > 0:
+    if column(flows, ("ura_pe", "per", "thm")).abs().sum() > 0:
+        pass  # the reactor links' own losses (entry "nuclear_2"), read on the model
+    elif efficiency and np.isfinite(efficiency) and efficiency > 0:
         flows[("ura_pe", "per", "thm")] = column(flows, ("ura_pe", "elc_se", "thm")) * (
             (1 - efficiency) / efficiency
         )
     else:
         logger.warning("no nuclear efficiency in the cost table; nuclear thermal losses omitted")
 
+    # -- 5b. thermal storage standing losses -------------------------------
+    # The stores lose heat over time (PyPSA ``standing_loss``), which no link
+    # reports; with cyclic stores, what goes in minus what comes out is that loss.
+    tes_in = sum_by(flows, where="Target", nodes=["tes_se"], by="Target").get(
+        "tes_se", _zeros(years)
+    )
+    tes_out = sum_by(flows, where="Source", nodes=["tes_se"], by="Source").get(
+        "tes_se", _zeros(years)
+    )
+    flows[("tes_se", "per", "sto")] = (tes_in - tes_out).clip(lower=0)
+
+    # -- 5c. AC line losses inside the region ---------------------------------
+    # Lines are not links, so no extraction row carries their losses. A region's
+    # trade is measured at its border, so only lines with both ends inside it lose
+    # energy on its node; on the study-wide node that is every line (the study-wide
+    # electricity node's whole gap; 2026-12-01).
+    losses = _line_losses(ctx, node, years)
+    if losses is not None:
+        flows[("elc_se", "per", "trl")] = losses
+
+    # -- 5d. pipeline compression electricity, read on the model ---------------
+    # Drawn at the sending end (port 2) of every pipeline. The extraction drops the
+    # pipelines crossing the region's border (their transport is trade), and with
+    # them this electricity, which then vanished from the electricity node; gas and
+    # CO2 pipelines had no edge at all (2026-12-01).
+    compression = _pipeline_compression(ctx, node, years)
+    if compression is not None:
+        flows[("elc_se", "per", "h2c")] = compression
+
     # -- 6. domestic production versus imports -----------------------------
     pe_supply = sum_by(flows, where="Source", nodes=pe, by="Source")
-    domestic = list(DOMESTIC_CARRIERS) + (["enc"] if aggregate else [])
+    if "pet_pe" in pe_supply:
+        pe_supply["pet_pe"] = pe_supply["pet_pe"] - _refinery_inputs(flows)
+    domestic = list(DOMESTIC_CARRIERS)
     for carrier in domestic:
         flows[("prod", f"{carrier}_pe", "")] = pe_supply.get(f"{carrier}_pe", _zeros(years))
+    # Domestic production the model has as its own generators (PyPSA-Eur-CANEU
+    # `gas/oil/coal production`, edge type ``mod``) is not imported.
+    def modelled(carrier):
+        return column(flows, ("prod", f"{carrier}_pe", "mod"))
+
+    if not aggregate and _has_networks(ctx):
+        # oil burnt straight from the EU oil bus (oil power plants) comes from the pool
+        flows[("eupi", "pet_pe", "")] = pe_supply.get("pet_pe", _zeros(years))
     for carrier in IMPORTED_CARRIERS:
-        flows[("imp", f"{carrier}_pe", "")] = pe_supply.get(f"{carrier}_pe", _zeros(years))
+        used = pe_supply.get(f"{carrier}_pe", _zeros(years))
+        source = "eupi" if (carrier in EU_POOL_CARRIERS and not aggregate) else "imp"
+        flows[(source, f"{carrier}_pe", "")] = (used - modelled(carrier)).clip(lower=0)
+    produced_gas = _gas_merit_order(ctx, node, years) if _has_networks(ctx) else None
+    if produced_gas is not None:
+        # EU / all countries: domestic gas in merit order, taken from the direct imports
+        imported = column(flows, ("imp", "gaz_pe", ""))
+        moved = np.minimum(produced_gas - modelled("gaz"), imported)
+        flows[("prod", "gaz_pe", "mod")] = modelled("gaz") + moved
+        flows[("imp", "gaz_pe", "")] = imported - moved
 
     for carrier, table, what in (
-        ("gaz", ctx.taxonomy.domestic_gas, "domestic gas production"),
-        ("pet", ctx.taxonomy.domestic_oil, "domestic oil production"),
+        ()  # the model's own supply generators say what is domestic and imported
+        if _has_networks(ctx)
+        else (
+            ("gaz", ctx.taxonomy.domestic_gas, "domestic gas production"),
+            ("pet", ctx.taxonomy.domestic_oil, "domestic oil production"),
+        )
     ):
-        used = pe_supply.get(f"{carrier}_pe", _zeros(years))
+        used = (pe_supply.get(f"{carrier}_pe", _zeros(years)) - modelled(carrier)).clip(lower=0)
         local = _domestic_production(ctx, node, table, years, what)
         flows[("prod", f"{carrier}_pe", "")] = np.minimum(used, local)
         flows[("imp", f"{carrier}_pe", "")] = (used - local).clip(lower=0)
+        if not aggregate:
+            # A node producing more than it uses (Norwegian gas fields) sends the
+            # surplus out by pipeline: an export, not a hole in the node.
+            surplus = (modelled(carrier) - pe_supply.get(f"{carrier}_pe", _zeros(years)))
+            flows[(f"{carrier}_pe", "exp", "")] = surplus.clip(lower=0)
 
-    # -- 7. biomass: exogenous potential versus modelled consumption -------
-    if not aggregate:
-        potential = biomass_potential(ctx, node, list(years))
-        if potential is not None:
-            # A horizon with no potential file keeps the model's own value;
-            # the négaWatt study ships none for its calibration year and the
-            # original patched that up with a hardcoded ``.loc['2020']``.
-            potential = potential.fillna(column(flows, ("prod", "enc_pe", "")))
-            used = pe_supply.get("enc_pe", _zeros(years))
-            flows[("prod", "enc_pe", "")] = potential
-            # Clipped, like the elc/hyd balances below.  The original left both
-            # signed, so one of the pair was always a negative flow: invisible
-            # in the Sankey, which filters ``> 0``, but not in the primary
-            # energy totals, where a negative export subtracted real supply.
-            flows[("imp", "enc_pe", "")] = (used - potential).clip(lower=0)
-            flows[("enc_pe", "exp", "")] = (potential - used).clip(lower=0)
+    # -- 7. solid biomass: the model's own generators and the import pool -----
+    # Domestic supply is the output of the node's solid-biomass generators; imports
+    # are the ``solid biomass import`` links from the EU import pool (code
+    # presencimp, eupi -> enc_pe), which on the study-wide Sankey are imports from
+    # outside. Both are read on the model (2026-11-18: an exogenous potential file
+    # used to set domestic supply and the import was the remainder).
+    generated = _measured_generation(
+        ctx, node, years, ("solid biomass", "unsustainable solid biomass"))
+    if generated is not None:
+        flows[("prod", "enc_pe", "")] = generated
+    elif not aggregate:
+        flows[("prod", "enc_pe", "")] = pe_supply.get("enc_pe", _zeros(years))
+    if aggregate:
+        pooled = column(flows, ("eupi", "enc_pe", ""))
+        flows[("eupi", "enc_pe", "")] = _zeros(years)
+        flows[("imp", "enc_pe", "")] = column(flows, ("imp", "enc_pe", "")) + pooled
 
     # -- 8. trade in secondary carriers ------------------------------------
     if not aggregate:
@@ -1001,10 +1584,18 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
         # remaining gap is now left visible for `graph_imbalances` to report,
         # which is the point of that check. D20.
         measured = _measured_electricity_trade(ctx, node, years)
+        # Hydrogen and gas: their pipelines' cross-border flows, read on the model.
+        pipelines = {"hyd_se": _measured_link_trade(ctx, node, years, H2_PIPELINES)}
+        gas = _measured_link_trade(ctx, node, years, GAS_PIPELINES)
+        if gas is not None:
+            flows[("imp", "gaz_se", "")], flows[("gaz_se", "exp", "")] = gas
         for carrier in TRADED_SE_CARRIERS:
             code = f"{carrier}_se"
             if code == "elc_se" and measured is not None:
                 flows[("imp", code, "")], flows[(code, "exp", "")] = measured
+                continue
+            if pipelines.get(code) is not None:
+                flows[("imp", code, "")], flows[(code, "exp", "")] = pipelines[code]
                 continue
             balance = consumed.get(code, _zeros(years)) - produced.get(code, _zeros(years))
             flows[("imp", code, "")] = balance.clip(lower=0)
@@ -1022,14 +1613,52 @@ def _close_energy_graph(ctx, node: str, flows: pd.DataFrame) -> pd.DataFrame:
             continue
         supply = produced.get(code, _zeros(years))
         demand = consumed.get(code, _zeros(years))
-        flows[("imp", code, "")] = (demand - supply - electricity).clip(lower=0)
-        flows[(code, "exp", "")] = (supply - demand - electricity).clip(lower=0)
+        into, out_of = ("eupi", "eupe") if carrier in EU_POOL_CARRIERS else ("imp", "exp")
+        if carrier not in EU_POOL_CARRIERS and _has_networks(ctx):
+            # no transport links in the model (ammonia): no trade between nodes;
+            # its imports are the model's import generators (type ``mod``)
+            flows[(into, code, "")] = _zeros(years)
+            flows[(code, out_of, "")] = _zeros(years)
+            continue
+        flows[(into, code, "")] = (demand - supply - electricity).clip(lower=0)
+        flows[(code, out_of, "")] = (supply - demand - electricity).clip(lower=0)
 
     # -- 10. (was: rural heat pumps exclude the agricultural share) --------
     # Moved to step 0 so the `pac_pe -> pac_fe` closure sees the corrected
     # residential edge.
 
+    # -- 11. EV charging straight from the grid to EV final energy ----------
+    _fold_bev_node(flows, years)
+
     return flows
+
+
+def _fold_bev_node(flows: pd.DataFrame, years) -> None:
+    """Draw EV charging as electricity -> EV, without the BEV pass-through (in place).
+
+    Without vehicle-to-grid the BEV node only passes the charging on to EV final
+    energy (Julien, 2026-12-01). Final energy is counted at the plug: smart
+    charging is the chargers' grid draw (their output plus their losses), which is
+    also what PyPSA-Eur-CANEU sets equal to the EV demand (the flexible load sits
+    on the EV battery bus net of the charger efficiency). The charging losses were
+    computed but had no edge: EV final energy was short of them and the
+    electricity node lost them. With V2G the node is kept: energy flows back.
+    """
+    v2g = column(flows, ("bev_se", "elc_se", ""))
+    loss = column(flows, ("elc_se", "per", "bevl"))
+    if (v2g.abs() > 0).any():
+        return
+    smart = column(flows, ("elc_se", "bev_se", "")) + loss
+    natural = column(flows, ("elc_se", "bev_se", "nat"))
+    if not ((smart.abs() > 0).any() or (natural.abs() > 0).any()):
+        return
+    drop = [c for c in flows.columns
+            if "bev_se" in (c[0], c[1]) or c == ("elc_se", "per", "bevl")]
+    flows.drop(columns=drop, inplace=True)
+    flows[("elc_se", "bev_fe", "")] = smart
+    flows[("elc_se", "bev_fe", "nat")] = natural
+    if ("bev_fe", "tra", "") in flows.columns:
+        flows[("bev_fe", "tra", "")] = column(flows, ("bev_fe", "tra", "")) + loss
 
 
 def _close_carbon_graph(
@@ -1043,22 +1672,8 @@ def _close_carbon_graph(
     """
     tax = ctx.taxonomy
     ghg_sectors = tax.codes_of_type("GHG_SECTORS")
-    pe = tax.codes_of_type("PRIMARY_ENERGIES")
-    fe = tax.codes_of_type("FINAL_ENERGIES")
     years = flows_co2.index
     aggregate = _study_wide(ctx, node)
-
-    pe_supply = sum_by(flows, where="Source", nodes=pe, by="Source")
-    fe_use = sum_by(flows, where="Source", nodes=fe, by="Source")
-
-    gas_intensity = ctx.cost("gas", "CO2 intensity", default=float("nan"))
-    methanol_co2 = ctx.cost("methanolisation", "carbondioxide-input", default=float("nan"))
-
-    # -- fossil gas emissions, from the gas actually burnt -----------------
-    if not aggregate and np.isfinite(gas_intensity):
-        flows_co2[("fgs_ghg", "gas_ghg", "")] = (
-            pe_supply.get("gaz_pe", _zeros(years)) * gas_intensity
-        )
 
     # -- net emissions: gross minus the biogenic and land-use sinks --------
     # With features.capped_emissions on, the net is drawn as two edges instead,
@@ -1073,51 +1688,69 @@ def _close_carbon_graph(
     if capped_emissions_enabled(ctx):
         flows_co2[("atm", "net_ghg", "net")] = _zeros(years)
     else:
-        flows_co2[("atm", "net_ghg", "net")] = (
-            inflows.get("atm", _zeros(years))
-            - inflows.get("bm_ghg", _zeros(years))
-            - inflows.get("luf_ghg", _zeros(years))
-            - column(flows_co2, ("atm", "stm", ""))
-            - column(flows_co2, ("atm", "blg_ghg", ""))
-            - column(flows_co2, ("atm", "blg_ghg", "cc"))
-        )
+        # Everything the atmosphere receives minus everything taken out of it:
+        # biogenic and land-use sinks, DAC, biogas, and the uptake abroad of
+        # carbon-neutral imports (atm -> gas / oil "bimp", "simp"), which the
+        # previous list of edges missed (NWE reference 2040, 2026-11-18).
+        net_nodes = ("net_ghg", "netcap_ghg", "netoth_ghg")
+        uptakes = [c for c in flows_co2.columns if c[0] == "atm" and c[1] not in net_nodes]
+        flows_co2[("atm", "net_ghg", "net")] = inflows.get("atm", _zeros(years)) - sum(
+            (flows_co2[c] for c in uptakes), _zeros(years))
 
-    # -- methanol trade carries its embodied CO2 ---------------------------
-    if not aggregate and np.isfinite(methanol_co2):
-        demand = fe_use.get("met_fe", _zeros(years))
-        produced = column(flows, ("hyd_se", "met_fe", ""))
-        flows_co2[("hth_ghg", "met_ghg", "")] = (demand - produced) * methanol_co2
-        flows_co2[("met_ghg", "eth_ghg", "")] = (produced - demand) * methanol_co2
-
-    # -- the fossil-oil node collects every oil combustion emission --------
+    # -- methanol trade carries its embodied CO2: a country's methanol node
+    # sits on the EU-wide methanol bus, so what it burns beyond what it makes
+    # came in (imported), the rest went out (exported). The residual of the node,
+    # at the carbon the model's own flows carry (the cost table's methanolisation
+    # CO2 input differs from the model's intensities, GB00AC, 2026-11-10).
     if not aggregate:
-        combustion = sum(
-            (
-                column(flows_co2, ("oil_ghg", "atm", kind))
-                for kind in ("rb", "rc", "oi", "hvc", "agr", "avi", "so", "tra")
-            ),
-            _zeros(years),
-        )
-        flows_co2[("fol_ghg", "oil_ghg", "")] = (
-            combustion
-            + column(flows_co2, ("oil_ghg", "hvc_ghg", "oil"))
-            - column(flows_co2, ("stm", "oil_ghg", ""))
-            - column(flows_co2, ("bm_ghg", "oil_ghg", "bio"))
-            # pypsa-wal: biomass-to-liquid; absent from the négaWatt taxonomy.
-            - column(flows_co2, ("bm_ghg", "oil_ghg", "bm"))
-        )
+        for edge in (("eupi_ghg", "met_ghg", ""), ("met_ghg", "eupe_ghg", "")):
+            flows_co2[edge] = _zeros(years)
+        out_m = sum_by(flows_co2, where="Source", nodes=["met_ghg"], by="Source")
+        in_m = sum_by(flows_co2, where="Target", nodes=["met_ghg"], by="Target")
+        net = out_m.get("met_ghg", _zeros(years)) - in_m.get("met_ghg", _zeros(years))
+        flows_co2[("eupi_ghg", "met_ghg", "")] = net.clip(lower=0.0)
+        flows_co2[("met_ghg", "eupe_ghg", "")] = (-net).clip(lower=0.0)
 
-    # -- for the aggregate node, fossil gas is the residual ----------------
-    if aggregate:
-        outflows = sum_by(flows_co2, where="Source", nodes=ghg_sectors, by="Source")
-        flows_co2[("fgs_ghg", "gas_ghg", "")] = (
-            outflows.get("gas_ghg", _zeros(years))
-            - column(flows_co2, ("blg_ghg", "gas_ghg", ""))
-            - column(flows_co2, ("blg_ghg", "gas_ghg", "cc"))
-            - column(flows_co2, ("bm_ghg", "gas_ghg", ""))
-            - column(flows_co2, ("bm_ghg", "gas_ghg", "cc"))
-            - column(flows_co2, ("stm", "gas_ghg", ""))
-        )
+    # -- a country draws its oil from the EU-wide oil bus and its gas through
+    # pipelines it does not book: its fossil inflow is every carbon flow leaving
+    # the fuel node (combustion, capture, feedstock, ...) minus the non-fossil
+    # inflows (synthetic, bio, imported neutral). The study-wide node reads them
+    # from the refineries and the gas supply, so its balance is a real check.
+    if not aggregate:
+        for fossil_node, fuel_node in (("fol_ghg", "oil_ghg"), ("fgs_ghg", "gas_ghg")):
+            out_f = sum_by(flows_co2, where="Source", nodes=[fuel_node], by="Source")
+            in_f = sum_by(flows_co2, where="Target", nodes=[fuel_node], by="Target")
+            fossil = [c for c in flows_co2.columns if c[0] == fossil_node and c[1] == fuel_node]
+            other_in = in_f.get(fuel_node, _zeros(years)) - sum(
+                (flows_co2[c] for c in fossil), _zeros(years))
+            for c in fossil:
+                flows_co2[c] = _zeros(years)
+            net = out_f.get(fuel_node, _zeros(years)) - other_in
+            if fuel_node == "oil_ghg":
+                # oil comes from the EU pool, not from a national fossil source
+                flows_co2[(fossil_node, fuel_node, "")] = _zeros(years)
+                flows_co2[("eupi_ghg", "oil_ghg", "")] = net.clip(lower=0.0)
+                flows_co2[("oil_ghg", "eupe_ghg", "")] = (-net).clip(lower=0.0)
+            elif _has_networks(ctx):
+                # gas: the node's own supply generators and its pipeline trade, read
+                # on the model (energy graph) at the carbon content the network burns
+                intensity = _gas_intensity(ctx, years)
+                flows_co2[(fossil_node, fuel_node, "")] = (
+                    column(flows, ("gaz_pe", "gaz_se", "")) * intensity)
+                flows_co2[("gimp_ghg", "gas_ghg", "")] = (
+                    column(flows, ("imp", "gaz_se", "")) * intensity)
+                flows_co2[("gas_ghg", "gexp_ghg", "")] = (
+                    column(flows, ("gaz_se", "exp", "")) * intensity)
+            else:
+                flows_co2[(fossil_node, fuel_node, "")] = net
+
+    # -- process emissions: the naphtha share enters from the naphtha node, the
+    # rest (calcination, ...) is drawn from "industrial processes" ------------
+    out_pro = sum_by(flows_co2, where="Source", nodes=["pro_ghg"], by="Source")
+    in_pro = sum_by(flows_co2, where="Target", nodes=["pro_ghg"], by="Target")
+    flows_co2[("indnes_ghg", "pro_ghg", "")] = (
+        out_pro.get("pro_ghg", _zeros(years)) - in_pro.get("pro_ghg", _zeros(years))
+    )
 
     return flows_co2
 
@@ -1155,6 +1788,59 @@ class Indicators:
         return self.ctx.taxonomy
 
     # -- final energy consumption ------------------------------------------
+    @cached_property
+    def flows_sankey(self) -> pd.DataFrame:
+        """:attr:`flows` with the decentral heat drawn through one heat node.
+
+        The final-energy accounting books each fuel's decentral heat straight on the
+        sector that uses it, shared out pro rata of the loads of each heat bus
+        (:func:`_decentral_heat_reallocation`). The Sankey instead draws only flows the
+        network has (user, 2026-12-03): every input's heat delivered to the ``rural
+        heat`` and ``urban decentral heat`` buses into :data:`DECENTRAL_HEAT_NODE`
+        (heat pumps split into electricity and ambient heat, boilers on their fuel,
+        solar thermal), and from it the loads of those buses: the buildings'
+        (``res``), low-temperature heat of industry (``ind``) and agriculture heat
+        (``agr``). Heat stored in water tanks and lost is the node's difference
+        (``-> per``). District heat keeps its own path. Without networks: unchanged.
+        """
+        cached = getattr(self.ctx, "_files", {}).get(("decentral_heat", str(self.node)))
+        if cached is None:
+            return self.flows
+        supply_fe, loads, moves = cached
+        flows = self.flows.copy()
+        years = flows.index
+        node = DECENTRAL_HEAT_NODE
+        heat_in = _zeros(years)
+        for fuel, heat in supply_fe.items():
+            heat = heat.reindex(years).fillna(0.0)
+            if not (heat.abs() > 0).any():
+                continue
+            moved = _zeros(years)
+            for sector in ("ind", "agr"):
+                amount = moves.get((fuel, sector))
+                if amount is None:
+                    continue
+                amount = amount.reindex(years).fillna(0.0)
+                moved = moved + amount
+                flows[(fuel, sector, "")] = column(flows, (fuel, sector, "")) - amount
+            short = _take_from(flows, _res_heat_columns(flows, fuel), heat - moved, years)
+            if (short > 1e-6).any():
+                logger.warning("%s: Sankey heat node: %s heat above the %s -> res edges "
+                               "by %s TWh", self.node, fuel, fuel, short.round(3).to_dict())
+            flows[(fuel, node, "")] = heat
+            heat_in = heat_in + heat
+        out = _zeros(years)
+        for sector, value in loads.items():
+            value = value.reindex(years).fillna(0.0)
+            flows[(node, sector, "")] = column(flows, (node, sector, "")) + value
+            out = out + value
+        rest = heat_in - out
+        if (rest < -1e-3).any():
+            logger.warning("%s: Sankey heat node: loads above the supply by %s TWh",
+                           self.node, (-rest).clip(lower=0.0).round(3).to_dict())
+        flows[(node, "per", "")] = rest.clip(lower=0.0)
+        return flows.loc[:, (flows.abs() > 0).any()]
+
     @cached_property
     def fec_carrier(self) -> pd.DataFrame:
         """Final consumption by energy carrier."""
@@ -1202,13 +1888,30 @@ class Indicators:
     # -- primary energy ----------------------------------------------------
     @cached_property
     def pec(self) -> pd.DataFrame:
-        """Primary energy supply by carrier."""
-        return sum_by(
+        """Primary energy supply by carrier.
+
+        A region (country, group) draws its oil products from the EU-wide oil bus
+        (``eupi -> pet_fe``) and never sees the crude behind them, so its primary
+        energy missed oil altogether and rose as oil was phased out. It is given
+        its share of the study-wide crude (refined oil and refinery losses), pro
+        rata to its draw on the pool (Julien, 2026-12-01): see
+        :func:`_pooled_oil_factor`. The regions then add up to the study-wide figure.
+        """
+        supply = sum_by(
             self.flows,
             where="Source",
             nodes=self._tax.codes_of_type("PRIMARY_ENERGIES"),
             by="Source",
         )
+        draw = column(self.flows, ("eupi", "pet_fe", ""))
+        if _study_wide(self.ctx, self.node) or not (draw > 0).any():
+            return supply
+        factor = _pooled_oil_factor(self.ctx, self.flows.index)
+        if factor is None:
+            return supply
+        supply = supply.copy()
+        supply["pet_pe"] = supply.get("pet_pe", _zeros(self.flows.index)) + draw * factor
+        return supply
 
     @cached_property
     def gfec_breakdown(self) -> pd.DataFrame:
@@ -1265,7 +1968,8 @@ class Indicators:
         renewable_liquid = (
             column(self.flows, ("enc_pe", "pet_fe", ""))
             + column(self.flows, ("hyd_se", "pet_fe", ""))
-            + column(self.flows, ("enc_pe", "pet_fe", "bio"))
+            + column(self.flows, ("ebf", "pet_fe", "bio"))
+            + column(self.flows, ("oth_pe", "pet_fe", ""))
         )
         fossil_liquid = column(self.flows, ("pet_pe", "pet_fe", ""))
         ratios["pet_fe"] = 100 * renewable_liquid / (fossil_liquid + renewable_liquid)
@@ -1308,6 +2012,73 @@ class Indicators:
     def ghg_sector(self) -> pd.DataFrame:
         """Emissions by emitting sector; removals carry a negative sign."""
         return self._signed("Source")
+
+    @cached_property
+    def ghg_sector_net(self) -> pd.DataFrame:
+        """Emissions by sector with the biogenic carbon credits on the burning sectors.
+
+        :attr:`ghg_sector` books the CO2 of burnt biomass, biogas and bio-liquids in the
+        sector that burns them (gross) and the carbon the biomass took up as separate
+        negative rows (:data:`BIO_CREDITS`). The inventory counts no CO2 for burnt
+        biomass (IPCC 2006, Vol. 2, ch. 1). Here, as in PATEX_PyPSA
+        ``scripts/co2_by_sector.py`` (T35):
+
+        * biomass burnt directly (sector edges on :data:`BIO_DIRECT`): its CO2 is
+          removed from the sector;
+        * pooled fuels (gas, oil, methanol): the bio carbon entering the node's pool
+          (carbon Sankey edges into the fuel node from biogas and biomass) is moved to
+          the pool's burners in proportion to their CO2, up to what they burn (burnt
+          bio counts 0, never less); any excess stays with the credit;
+        * what is left of the credits is carbon taken up but not re-emitted here
+          (captured, kept in products, sent abroad in fuels): one row
+          :data:`BIO_NET_REMOVAL`, net of the inventory correction that re-emits the
+          bio carbon kept in products (``prd_ghg``, PyPSA-Eur-CANEU audit #7).
+
+        Synthetic fuels and carbon-neutral imports (``cni_ghg``) are left as they are.
+        The total of every year equals that of :attr:`ghg_sector`.
+        """
+        gross = self.flows_ghg
+        signed = self.ghg_sector.copy()
+        zero = pd.Series(0.0, index=gross.index)
+        sources = gross.columns.get_level_values("Source")
+        targets = gross.columns.get_level_values("Target")
+        is_sector = ~sources.isin(GHG_REMOVALS)
+        moved: dict[str, pd.Series] = {}
+
+        def move(sector: str, value: pd.Series) -> None:
+            moved[sector] = moved.get(sector, zero) + value
+
+        pairs = pd.Index(list(zip(sources, targets)))
+        direct = is_sector & targets.isin(BIO_DIRECT)
+        for col in gross.columns[direct]:
+            move(col[0], gross[col])
+        co2 = self.flows_co2
+        for fuel, (node, bio_sources) in BIO_POOLS.items():
+            bio_in = sum((co2[c] for c in co2.columns
+                          if c[1] == node and c[0] in bio_sources), zero)
+            burners = gross.columns[is_sector & (targets == fuel) & ~direct
+                                    & ~pairs.isin(list(NOT_POOL_BURNERS))]
+            burned = sum((gross[c] for c in burners), zero)
+            share = (bio_in / burned.where(burned > 0)).clip(upper=1.0).fillna(0.0)
+            for col in burners:
+                move(col[0], gross[col] * share)
+        # the inventory correction that re-emits bio carbon kept in products cancels
+        # part of the credit: it goes with what is left of the credits, not industry
+        for col in gross.columns[is_sector & (targets == "prd_ghg")]:
+            move(col[0], gross[col])
+        total_moved = sum(moved.values(), zero)
+        for sector, value in moved.items():
+            signed[sector] = signed.get(sector, zero) - value
+        credits = [c for c in BIO_CREDITS if c in signed.columns]
+        rest = signed[credits].sum(axis=1) + total_moved  # credits are negative
+        signed = signed.drop(columns=credits)
+        signed[BIO_NET_REMOVAL] = rest.clip(upper=0.0)
+        # a positive rest would mean more credit moved than taken up: keep it visible
+        if (rest > 1e-6).any():
+            logger.warning("node %s: bio credits moved exceed the uptake by %s Mt",
+                           self.node, rest.clip(lower=0.0).round(3).to_dict())
+            signed[BIO_NET_REMOVAL] = rest
+        return signed.loc[:, (signed.abs() > 1e-9).any()]
 
     @cached_property
     def ghg_source(self) -> pd.DataFrame:
@@ -1367,13 +2138,18 @@ class Indicators:
         """
         years = self.flows.index
         domestic_pe = _endpoint_sum(self.flows, "Source", "prod")
-        net_pe = _endpoint_sum(self.flows, "Source", "imp") - _endpoint_sum(
-            self.flows, "Target", "exp"
+        # The EU pools (``eupi`` / ``eupe``) are imports and exports of the region.
+        net_pe = (
+            _endpoint_sum(self.flows, "Source", "imp")
+            + _endpoint_sum(self.flows, "Source", "eupi")
+            - _endpoint_sum(self.flows, "Target", "exp")
+            - _endpoint_sum(self.flows, "Target", "eupe")
         )
         mode = nuclear_primary_mode(self.ctx)
         if mode in NUCLEAR_PRIMARY_ELECTRICAL:
             nuc_elc = column(self.flows, ("ura_pe", "elc_se", "thm"))
-            ura_imp = column(self.flows, ("imp", "ura_pe", ""))
+            ura_imp = column(self.flows, ("imp", "ura_pe", "")) + column(
+                self.flows, ("eupi", "ura_pe", ""))
             # Both electrical modes drop the reactor's thermal losses from the
             # balance; they differ only in which side the kWh land on.
             net_pe = net_pe - ura_imp
@@ -1420,6 +2196,27 @@ class Indicators:
 # ---------------------------------------------------------------------------
 
 
+def _gas_merit_order(ctx, node: str, years) -> pd.Series | None:
+    """Domestic fossil gas of the EU or of all modelled countries [TWh/a] in merit order
+    (:meth:`~pypsa2html.extract.supply_limits.SupplyBalance.gas_origin`); ``None`` for a
+    single country (its page keeps the model's flows) or without supply caps."""
+    from .charts.supply_limits import _balances
+    from .extract.supply_limits import EUROPE
+
+    if not getattr(ctx, "horizons", None):
+        return None
+    aggregate = getattr(getattr(ctx, "nodes", None), "aggregate_code", None)
+    region = "EU" if node == "EU" else EUROPE if node == aggregate else None
+    balances = _balances(ctx) if region else None
+    if not balances:
+        return None
+    out = {y: balances[int(y)].gas_origin().get(region, {}).get("domestic")
+           for y in years if int(y) in balances}
+    if len(out) < len(years) or any(v is None for v in out.values()):
+        return None
+    return pd.Series(out, dtype=float).reindex(years)
+
+
 def build(ctx, node: str, *, energy: pd.DataFrame, carbon: pd.DataFrame) -> Indicators:
     """Build the indicator set for one node from two long flow tables.
 
@@ -1440,6 +2237,7 @@ def build(ctx, node: str, *, energy: pd.DataFrame, carbon: pd.DataFrame) -> Indi
     flows = _close_energy_graph(ctx, node, flows)
     _warn_imbalances(ctx, node, flows)
     flows_co2 = _close_carbon_graph(ctx, node, flows_co2, flows)
+    _warn_imbalances(ctx, node, flows_co2, carbon=True)
 
     return Indicators(ctx=ctx, node=node, flows=flows, flows_co2=flows_co2, flows_ghg=flows_ghg)
 

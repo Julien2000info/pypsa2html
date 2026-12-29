@@ -52,6 +52,7 @@ _STORAGE_RENAMES = {
     "battery": "Grid-scale battery",
     "home battery": "Grid-scale battery",
     "gas": "Gas storage",
+    "methanol": "Methanol storage",
 }
 
 #: Energy-flow codes -> (demand group, sector label) for sectoral demands.
@@ -61,6 +62,8 @@ _DEMAND_CODES: dict[str, tuple[str, str]] = {
     "preshydcfneind": ("Non-energy", "H2 for non-energy"),
     "preshydwati": ("hydrogen", "shipping hydrogen"),
     "preslqfcffrewati": ("oil", "shipping oil"),
+    "presgazcfwati": ("methane", "shipping gas"),  # PyPSA-Eur-CANEU (exogenous shares)
+    "preammwati": ("ammonia", "shipping ammonia"),
     "preselccfagr": ("electricity", "agriculture electricity"),
     "presvapcfagr": ("heat", "agriculture heat"),
     "prespetcfagr": ("oil", "agriculture oil"),
@@ -75,6 +78,10 @@ _DEMAND_CODES: dict[str, tuple[str, str]] = {
     "presvapcfind": ("heat", "low-temperature heat for industry"),
     "prespetcfneind": ("Non-energy", "naphtha for non-energy"),
     "preserail": ("electricity", "electricity demand for rail network"),
+    "preselccfavi": ("electricity", "aviation electricity demand"),
+    "preselccfwati": ("electricity", "shipping electricity demand"),
+    "preshydras": ("hydrogen", "hydrogen demand for rail network"),
+    "presgazcftra": ("methane", "land transport gas demand"),
     "presvapcfdhs": ("heat", "Residential and tertiary DH demand"),
     # The three residential/tertiary heat buses each emit their own code in
     # carrier_flows_energy.csv: rural -> demandheat, urban decentral ->
@@ -93,8 +100,14 @@ _DEMAND_CODES: dict[str, tuple[str, str]] = {
     "demandheats": ("heat", "Residential and tertiary heat demand"),
     "presenccfind": ("solid biomass", "solid biomass for Industry"),
     "presenccfindd": ("solid biomass", "solid biomass for Industry"),
-    "preammind": ("hydrogen", "NH3"),
+    "preammind": ("ammonia", "NH3"),  # own carrier and Sankey node, not hydrogen
     "prespetcfind": ("oil", "Oil for industry"),
+    # Non-electric cooking (PyPSA-Eur-CANEU, PatEx soft-link).
+    "presgazcfcook": ("methane", "gas for cooking demand"),
+    "prespetcfcook": ("oil", "oil for cooking demand"),
+    "prescmscfcook": ("coal", "coal for cooking demand"),
+    "presenccfcook": ("solid biomass", "solid biomass for cooking demand"),
+    "preshydcfcook": ("hydrogen", "hydrogen for cooking demand"),
 }
 
 
@@ -119,7 +132,7 @@ def parse_nodal_csv(raw: pd.DataFrame) -> pd.DataFrame:
     labels = raw.iloc[:, 0].astype(str)
     ph_hits = labels[labels == "planning_horizon"]
     if ph_hits.empty:
-        raise ValueError("nodal CSV has no 'planning_horizon' header row")
+        return _parse_flat_nodal_csv(raw)
     ph_idx = int(ph_hits.index[0])
     header_idx = ph_idx + 1
     if header_idx >= len(raw):
@@ -152,6 +165,46 @@ def parse_nodal_csv(raw: pd.DataFrame) -> pd.DataFrame:
         meta_cols.append((j, str(name).strip()))
 
     body = raw.iloc[header_idx + 1 :].copy()
+    out = pd.DataFrame({name: body.iloc[:, j].to_numpy() for j, name in meta_cols})
+    for year, j in zip(years, year_cols, strict=True):
+        out[year] = pd.to_numeric(body.iloc[:, j].to_numpy(), errors="coerce")
+    return out.reset_index(drop=True)
+
+
+def _year_label(value) -> str | None:
+    """``"2030"`` for a header cell holding a year (read as text or as a number)."""
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        return None
+    if number.is_integer() and 1900 <= number <= 2200:
+        return str(int(number))
+    return None
+
+
+def _parse_flat_nodal_csv(raw: pd.DataFrame) -> pd.DataFrame:
+    """Single-header layout of current PyPSA-Eur (``make_summary`` since 2025).
+
+    One header row: the meta fields (``cost``, ``component``, ``location``,
+    ``carrier``, …) followed by one column per planning horizon, named by its
+    year. As for the multi-header layout, horizons come from the header only.
+    """
+    year_cols: list[int] = []
+    years: list[str] = []
+    meta_cols: list[tuple[int, str]] = []
+    for j, value in enumerate(raw.iloc[0]):
+        year = _year_label(value)
+        if year is not None:
+            years.append(year)
+            year_cols.append(j)
+        elif pd.notna(value) and str(value).strip():
+            meta_cols.append((j, str(value).strip()))
+    if not years:
+        raise ValueError(
+            "nodal CSV has neither a 'planning_horizon' header row nor year columns"
+        )
+
+    body = raw.iloc[1:]
     out = pd.DataFrame({name: body.iloc[:, j].to_numpy() for j, name in meta_cols})
     for year, j in zip(years, year_cols, strict=True):
         out[year] = pd.to_numeric(body.iloc[:, j].to_numpy(), errors="coerce")
@@ -1083,3 +1136,118 @@ def demand_table(ctx: BuildContext, node: str) -> pd.DataFrame | None:
         pd.DataFrame(rows).drop_duplicates("sector").set_index("sector")["group"]
     )
     return out.loc[~(out == 0).all(axis=1)]
+
+
+#: StorageUnits shown as storage energy (``p_nom_opt`` x ``max_hours``) in
+#: :func:`network_capacity_table`; the store view of ``capacity_table`` reads
+#: Stores only.
+_STORAGE_UNIT_NAMES = {"PHS": "Pumped hydro storage", "hydro": "Hydro reservoirs"}
+
+
+def network_capacity_table(
+    ctx: BuildContext, node: str, kind: UtilisationKind = "power"
+) -> pd.DataFrame | None:
+    """Installed capacities per technology group read on the solved networks.
+
+    The rows and admission rules of :func:`utilisation_table` (MW at the port
+    ``p_nom`` is rated at: electricity input for electrolysis, output for a
+    battery discharger; MWh of ``e_nom_opt`` for stores), so the figure does
+    not need ``csvs/nodal_capacities.csv``.  ``storage`` adds pumped hydro and
+    hydro reservoirs, which are StorageUnits.  Columns are the year strings.
+    """
+    if not hasattr(ctx, "networks") or not hasattr(ctx, "horizons"):
+        return None
+    key = ("network_capacity_table", str(node), kind)
+    files = getattr(ctx, "_files", None)
+    if files is not None and key in files:
+        value = files[key]
+        return None if value is None else value.copy()
+
+    columns: dict[str, pd.Series] = {}
+    for horizon in ctx.horizons:
+        terms = _utilisation_terms(ctx, node, horizon, kind)
+        capacity = terms[1] if terms is not None else pd.Series(dtype=float)
+        if kind == "storage":
+            n = ctx.networks[horizon]
+            units = n.storage_units
+            index = ctx.component_index(horizon, "storage_units", node)
+            if len(index) and not units.empty:
+                rows = units.loc[units.index.intersection(index)]
+                rows = rows.loc[rows["carrier"].isin(list(_STORAGE_UNIT_NAMES))]
+                if not rows.empty:
+                    energy = (
+                        pd.to_numeric(rows["p_nom_opt"], errors="coerce").fillna(0.0)
+                        * pd.to_numeric(rows["max_hours"], errors="coerce").fillna(0.0)
+                    )
+                    extra = energy.groupby(rows["carrier"].map(_STORAGE_UNIT_NAMES)).sum()
+                    capacity = pd.concat([capacity, extra]).groupby(level=0).sum()
+        columns[str(horizon)] = capacity
+    table = pd.DataFrame(columns).fillna(0.0) if columns else None
+    if table is not None and table.empty:
+        table = None
+    if files is not None:
+        files[key] = table
+    return None if table is None else table.copy()
+
+
+# ---------------------------------------------------------------------------
+# Power plants on their electric output
+# ---------------------------------------------------------------------------
+
+#: Rows of :func:`plant_capacity_table` and the Link carriers each one sums.
+PLANT_GROUPS: dict[str, tuple[str, ...]] = {
+    "nuclear": ("nuclear",),
+    "CCGT": ("CCGT", "CCGT CC"),
+    "OCGT": ("OCGT",),
+    "gas CHP": ("urban central gas CHP", "urban central gas CHP CC"),
+}
+
+#: Battery power on the AC side: ``p_nom_opt x efficiency`` of the dischargers
+#: (``p_nom`` of a discharger is rated at the store side).  PyPSA-Eur ties the
+#: charger's ``p_nom`` (AC input) to the discharger's AC output, so the row is
+#: both the charging and the discharging power.
+BATTERY_POWER_GROUPS: dict[str, tuple[str, ...]] = {
+    "battery power": ("battery discharger", "home battery discharger"),
+}
+
+
+def plant_capacity_table(ctx: BuildContext, node: str,
+                         groups: dict[str, tuple[str, ...]] | None = None) -> pd.DataFrame | None:
+    """Thermal power plants rated on their electric output [MW], group x year.
+
+    ``p_nom_opt x efficiency`` of the Links of :data:`PLANT_GROUPS`: ``p_nom``
+    of a power-plant Link is its fuel input, which overstates a CCGT by ~1.8
+    and a reactor by ~3 against the MW everyone quotes.  The electricity bus is
+    ``bus1`` for all of them (a CHP's heat is ``bus2``).  Attributed to ``node``
+    by :meth:`~pypsa2html.context.BuildContext.component_index`, so a plant
+    drawing on an EU-wide fuel bus counts where it delivers.
+    """
+    if not hasattr(ctx, "networks") or not hasattr(ctx, "horizons"):
+        return None
+    groups = PLANT_GROUPS if groups is None else groups
+    key = ("plant_capacity_table", str(node), tuple(groups))
+    files = getattr(ctx, "_files", None)
+    if files is not None and key in files:
+        value = files[key]
+        return None if value is None else value.copy()
+
+    group_of = {carrier: group for group, carriers in groups.items() for carrier in carriers}
+    columns: dict[str, pd.Series] = {}
+    for horizon in ctx.horizons:
+        links = ctx.networks[horizon].links
+        index = ctx.component_index(horizon, "links", node)
+        rows = links.loc[links.index.intersection(index)]
+        rows = rows.loc[rows["carrier"].isin(list(group_of))]
+        rating = (
+            pd.to_numeric(rows["p_nom_opt"], errors="coerce").fillna(0.0)
+            * pd.to_numeric(rows["efficiency"], errors="coerce").fillna(0.0)
+        )
+        columns[str(horizon)] = rating.groupby(rows["carrier"].map(group_of)).sum()
+    table = pd.DataFrame(columns).fillna(0.0) if columns else None
+    if table is not None:
+        table = table.reindex([g for g in groups if g in table.index])
+        if table.empty or not (table > 0).any().any():
+            table = None
+    if files is not None:
+        files[key] = table
+    return None if table is None else table.copy()

@@ -68,6 +68,10 @@ logger = logging.getLogger(__name__)
 #: PyPSA works in MWh, the report in TWh.
 MWH_PER_TWH = 1.0e6
 
+#: Links that carry a carrier between nodes; their trade is measured at the border.
+_TRANSMISSION_LINKS = ("DC", "H2 pipeline", "H2 pipeline retrofitted", "H2 pipeline (Kernnetz)",
+                       "gas pipeline", "gas pipeline new", "CO2 pipeline")
+
 #: Pseudo bus carrier for the residual of a link's energy balance.
 LOSSES = "losses"
 
@@ -195,6 +199,20 @@ def _load_totals(ctx: BuildContext, horizon: int) -> pd.Series:
     return _cache_get(ctx, ("load_totals", horizon), factory)
 
 
+def _typical_port_carrier(network, port: int) -> pd.Series:
+    """Link carrier → the bus carrier its ``bus{port}`` has wherever it is connected."""
+    column = f"bus{port}"
+    if column not in network.links:
+        return pd.Series(dtype=object)
+    links = network.links[network.links[column].astype(str) != ""]
+    carriers = links[column].map(network.buses.carrier).dropna()
+    if carriers.empty:
+        return pd.Series(dtype=object)
+    return carriers.groupby(links.loc[carriers.index, "carrier"]).agg(
+        lambda s: s.mode().iloc[0]
+    )
+
+
 def _link_flows(
     network,
     index: pd.Index,
@@ -213,6 +231,14 @@ def _link_flows(
         for port in ports
         if f"bus{port}" in links.columns
     }
+    # Carbon-neutral imports (PyPSA-Eur-CANEU ``import biogas``, ``import bioliquids``,
+    # ``import gas`` ...) take their CO2 from the atmosphere at port 0 and deliver the
+    # fuel at port 1: their energy row would start on a CO2 bus and be dropped as
+    # bookkeeping (NWE run 2040: the imported biomethane into DE vanished,
+    # hidden by the fossil-gas remainder). The link itself is the source.
+    if 0 in bus_carrier:
+        imported = (bus_carrier[0] == _CO2) & links["carrier"].str.startswith("import ")
+        bus_carrier[0] = bus_carrier[0].where(~imported, links["carrier"])
     if totals is None:
         weights = network.snapshot_weightings.generators
         total = {port: _port_total(network, weights, port, index) for port in ports}
@@ -227,6 +253,26 @@ def _link_flows(
         if connected is None:
             continue
         keep = connected.notna() & (links[f"bus{port}"].astype(str) != "")
+        # A port left empty here but connected for the same carrier elsewhere (e.g.
+        # methanolisation waste heat where the node has no district heating) gets a
+        # zero row on the usual bus carrier: the entry ranking (``_rank_entries``) is
+        # by port, and a missing row shifts the later ports onto the wrong codes
+        # (Shetland 2026-11-09: the electricity input was booked as waste heat).
+        typical = _typical_port_carrier(network, port)
+        placeholder = ~keep & links["carrier"].map(typical).notna()
+        if placeholder.any():
+            rows.append(
+                pd.DataFrame(
+                    {
+                        "carrier": links["carrier"][placeholder],
+                        "source": bus_carrier[0][placeholder],
+                        "target": links["carrier"][placeholder].map(typical),
+                        "value": 0.0,
+                        "origin": "link",
+                        "port": port,
+                    }
+                )
+            )
         if not keep.any():
             continue
         rows.append(
@@ -498,9 +544,14 @@ def _rail_demand(ctx: BuildContext, node: str, horizon: int) -> float:
 def _ammonia_demand(ctx: BuildContext, node: str, horizon: int) -> float | None:
     """Industrial ammonia demand, which is not a load in the network."""
     clusters = ctx.config.model.clusters
-    name = f"industrial_energy_demand_base_s_{clusters}_{horizon}.csv"
-    if not (ctx.resources_dir / name).exists():
-        logger.info("%s absent: no ammonia row for %s", name, horizon)
+    # Legacy name, then current PyPSA-Eur (per node, no cluster wildcard).
+    names = [
+        f"industrial_energy_demand_base_s_{clusters}_{horizon}.csv",
+        f"industrial_energy_demand_{horizon}.csv",
+    ]
+    name = next((n for n in names if (ctx.resources_dir / n).exists()), None)
+    if name is None:
+        logger.info("none of %s: no ammonia row for %s", names, horizon)
         return None
     table = ctx.read_csv(name, base="resources", index_col=0)
     if table is None or "ammonia" not in table.columns:
@@ -546,7 +597,13 @@ def _extra_rows(
 ) -> pd.DataFrame:
     """Rows the network does not contain: rail, ammonia, CLEVER overlays."""
     rows = []
-    ammonia = _ammonia_demand(ctx, node, horizon)
+    # Where ammonia is a network carrier with an NH3 load, the industrial demand is
+    # that load (entry ``NH3_2``, amm_fe -> ind) and the ammonia comes from
+    # Haber-Bosch: the hydrogen-to-ammonia shortcut row stays, at zero, so that the
+    # load keeps its ``NH3_2`` entry (it took ``NH3`` and was drawn hyd_se -> amm_fe).
+    network = ctx.networks[int(horizon)] if hasattr(ctx, "networks") else None
+    has_nh3_load = network is not None and (network.loads.carrier == "NH3").any()
+    ammonia = 0.0 if has_nh3_load else _ammonia_demand(ctx, node, horizon)
     if ammonia is not None:
         rows.append(("NH3", "H2", "ammonia for industry", ammonia))
 
@@ -656,6 +713,64 @@ def _orient(flows: pd.DataFrame) -> pd.DataFrame:
     return flows
 
 
+#: Pseudo source of the energy a link delivers beyond its inputs' lower heating value.
+LHV_GAIN = "lhv gain"
+
+#: Links whose negative energy residual has its own treatment: heat pumps (ambient
+#: heat rows) and naphtha for industry (process-emission port, ``*_4`` code).
+_GAIN_EXCLUDED = ("heat pump", "naphtha for industry")
+
+
+def _lhv_gains(flows: pd.DataFrame) -> pd.DataFrame:
+    """A link whose outputs exceed its inputs (condensing boilers, biomass CHPs with
+    flue-gas condensation: technology-data efficiencies on the lower heating value)
+    has a negative loss. ``_orient`` turned it into a loss drawn the other way, which
+    the code table read as an ordinary loss: the fuel node then lost twice the gain
+    (DE 2030 biomass CHPs, 2026-11-18). It becomes an inflow from
+    ``lhv gain`` into the link's input carrier, entry ``<carrier> (LHV gain)``."""
+    gain = (
+        (flows["source"] == LOSSES)
+        & (flows["origin"] == "link")
+        & ~flows["carrier"].str.contains("|".join(_GAIN_EXCLUDED), na=False)
+    )
+    if gain.any():
+        flows = flows.copy()
+        flows.loc[gain, "source"] = LHV_GAIN
+        flows.loc[gain, "carrier"] = flows.loc[gain, "carrier"] + " (LHV gain)"
+    return flows
+
+
+def _merge_generators_into_links(flows: pd.DataFrame) -> pd.DataFrame:
+    """A generator that does what a same-carrier link's output port does joins that row.
+
+    PyPSA-Eur can model one technology both ways at once: in myopic runs nuclear
+    is a Generator on the AC bus for some plants and a Link from ``uranium`` for
+    others.  Ranked apart, the link rows take ``nuclear`` / ``nuclear_2`` wherever
+    a region has one (even at zero output) and push the generator to
+    ``nuclear_3``, which no code maps -- the study-wide Sankey lost all Belgian
+    nuclear (2030) while the BE page, without a link, showed it.
+    Merged, the name no longer depends on which plants a region happens to hold.
+    """
+    links = flows[(flows["origin"] == "link") & (flows["target"] != LOSSES)]
+    if links.empty:
+        return flows
+    flows = flows.copy()
+    first = links.sort_values(["sign", "port"], kind="stable").drop_duplicates(
+        ["carrier", "target"]
+    )
+    key = first.set_index(["carrier", "target"])
+    generator = flows["origin"] == "generator"
+    for idx in flows.index[generator]:
+        match = (flows.at[idx, "carrier"], flows.at[idx, "target"])
+        if match not in key.index:
+            continue
+        row = key.loc[match]
+        flows.loc[idx, ["source", "origin", "port", "sign"]] = [
+            row["source"], "link", row["port"], row["sign"],
+        ]
+    return _group(flows)
+
+
 def _drop_structural(flows: pd.DataFrame) -> pd.DataFrame:
     """Rows that can never be an energy flow, dropped before ranking."""
     source, target = flows["source"], flows["target"]
@@ -687,9 +802,20 @@ def _flows_for_horizon(ctx: BuildContext, node: str, horizon: int) -> pd.Series:
     totals = _link_port_totals(ctx, horizon)
 
     links = _select(ctx, network, node, "links", horizon)
+    # Transmission links crossing the node's border: their trade is read at each end
+    # (sent at port 0, received at port 1, see indicators._measured_electricity_trade),
+    # so their losses fall outside the node. Only links with both ends inside count
+    # (Mallorca 2030: HVDC losses were booked twice, 2026-11-18).
+    locations = ctx.locations_for(node) if hasattr(ctx, "locations_for") else None
+    if locations is not None:
+        static = network.links.loc[links]
+        border = static["carrier"].isin(_TRANSMISSION_LINKS) & ~static["bus1"].map(
+            network.buses["location"]).isin(locations)
+        links = links[~border.to_numpy()]
     flows = _link_flows(network, links, totals=totals)
     flows = _heat_pump_rows(network, links, flows, totals=totals)
     flows = _orient(flows)
+    flows = _lhv_gains(flows)
 
     # DAC has no single output bus: the legacy code relabelled every DAC row so
     # that the CO2 ports survive the CO2 filter below.  Kept for compatibility
@@ -704,7 +830,9 @@ def _flows_for_horizon(ctx: BuildContext, node: str, horizon: int) -> pd.Series:
     ):
         parts.append(_one_port_flows(ctx, network, node, horizon, component, origin))
 
-    rail = _rail_demand(ctx, node, horizon)
+    # A network with its own rail load (PyPSA-Eur-CANEU) needs no estimate.
+    has_rail_load = network.loads["carrier"].eq("rail electricity").any()
+    rail = 0.0 if has_rail_load else _rail_demand(ctx, node, horizon)
     clever = _clever_industry(ctx, node, horizon)
     overrides = (
         {
@@ -723,12 +851,25 @@ def _flows_for_horizon(ctx: BuildContext, node: str, horizon: int) -> pd.Series:
     everything = pd.concat([part for part in parts if len(part)], ignore_index=True)
     # The two fossil commodities are renamed so that the generator row does not
     # collapse onto `source == target`.
-    fossil = {"gas": "fossil gas", "oil": "fossil oil"}
+    fossil = {"gas": "fossil gas", "oil": "fossil oil", "oil primary": "crude oil"}
     generator = everything["origin"] == "generator"
     for column in ("carrier", "source"):
         everything.loc[generator, column] = everything.loc[generator, column].replace(fossil)
 
+    # Heat vents are generators that *take* heat (p ≤ 0).  Drawn as heat -> vented:
+    # left as carrier -> heat bus, both ends fold to "heat" below and the row is
+    # dropped as structural, so the heat node did not balance (NL 2050).
+    vent = generator & everything["carrier"].str.endswith(" heat vent", na=False)
+    everything.loc[vent, "source"] = everything.loc[vent, "target"]
+    everything.loc[vent, "target"] = "vented"
+    everything.loc[vent, "value"] = everything.loc[vent, "value"].abs()
+    # A storage unit without inflow (PHS) nets to its round-trip losses, which are
+    # negative; they are drawn as a loss edge, so the magnitude is kept.
+    phs = (everything["origin"] == "storage_unit") & (everything["carrier"] == "PHS")
+    everything.loc[phs, "value"] = everything.loc[phs, "value"].abs()
+
     everything = _aggregate_carriers(everything)
+    everything = _merge_generators_into_links(everything)
     everything = _drop_structural(everything)
     everything["entry"] = _rank_entries(everything)
     flat = everything.set_index("entry")["value"].astype(float)

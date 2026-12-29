@@ -499,6 +499,50 @@ def line_chart(
     return fig
 
 
+def order_by_first_horizon(data: pd.DataFrame) -> pd.DataFrame:
+    """Rows of a category x horizon table, largest first by absolute value in the
+    earliest horizon; ties (e.g. zero in the first horizon) by the next horizons.
+
+    For charts whose categories share one axis across horizons (grouped bars,
+    capacity panels), where one order must serve every horizon.
+    """
+    if data is None or data.empty or not len(data.columns):
+        return data
+    key = data.astype(float).abs().fillna(0.0)
+    order = sorted(range(len(key)), key=lambda i: tuple(-v for v in key.iloc[i].values))
+    return data.iloc[order]
+
+
+#: Default of ``output.bar_min_share`` (set from the config at build time).
+BAR_MIN_SHARE = 0.02
+#: Name and colour of the merged small categories.
+OTHER_LABEL = "Other (small items)"
+OTHER_COLOR = "#b0b0b0"
+
+
+def merge_small(data: pd.DataFrame, min_share: float) -> pd.DataFrame:
+    """Merge the categories (rows) below ``min_share`` of their bar's absolute total
+    in every horizon (column) into one :data:`OTHER_LABEL` row."""
+    if not min_share or data.empty:
+        return data
+    data = data.copy()
+    data.attrs = {}  # e.g. the demand table's "groups" Series: concat cannot compare it
+    total = data.abs().sum(axis=0).replace(0.0, float("nan"))
+    share = data.abs().div(total, axis=1).fillna(0.0)
+    small = share.index[(share < min_share).all(axis=1)]
+    if len(small) < 2:  # merging a single item gains nothing
+        return data
+    other = data.loc[small].sum(axis=0).rename(OTHER_LABEL)
+    return pd.concat([data.drop(index=small), other.to_frame().T])
+
+
+def _largest_first(values: pd.Series) -> list:
+    """Non-zero categories of one bar, largest absolute value first (stable)."""
+    v = values.astype(float).fillna(0.0)
+    v = v[v != 0]
+    return sorted(v.index, key=lambda k: -abs(v[k]))
+
+
 def stacked_bar(
     df: pd.DataFrame,
     colors: dict[str, str] | None,
@@ -507,6 +551,8 @@ def stacked_bar(
     *,
     signed: bool = True,
     scale: float = 1.0,
+    min_share: float | None = None,
+    totals: bool = False,
 ) -> go.Figure | None:
     """Stacked (or relative) bar chart of a tech × year table.
 
@@ -516,9 +562,14 @@ def stacked_bar(
     ``create_clustered_costs``, ``create_investment_costs``,
     ``create_operational_costs``).
 
-    When ``signed`` is true, positive and negative values are split so
-    ``barmode='relative'`` stacks credits below the axis.  ``scale`` multiplies
-    every value (e.g. ``1e-3`` to show MW as GW).
+    Each bar is sorted on its own, largest contribution first (next to the axis);
+    the legend lists the categories in the visual order of the first bar, then
+    those absent from it (user, 2026-11-10). One trace per category and bar, so
+    that the order can differ between bars; one legend entry per category.
+
+    With ``signed``, ``barmode='relative'`` stacks credits below the axis.
+    ``scale`` multiplies every value (e.g. ``1e-3`` to show MW as GW).
+    ``totals`` writes each bar's sum above it (:func:`add_bar_totals`).
     """
     if df is None or df.empty or not len(df.columns):
         return None
@@ -527,47 +578,38 @@ def stacked_bar(
     data = data.loc[~(data == 0).all(axis=1)]
     if data.empty:
         return None
+    data = merge_small(data, BAR_MIN_SHARE if min_share is None else min_share)
     years = [str(c) for c in data.columns]
-    transposed = data.T
-    transposed.index = years
+    data.columns = years
     palette = dict(colors or {})
+    palette.setdefault(OTHER_LABEL, OTHER_COLOR)
+
+    # legend: first bar top-down (positives from the top of the stack, then
+    # negatives from the axis down), then categories that appear later
+    first = data[years[0]].fillna(0.0)
+    order0 = _largest_first(first)
+    visual = [t for t in reversed(order0) if first[t] > 0] + [t for t in order0 if first[t] < 0]
+    later = [t for y in years[1:] for t in _largest_first(data[y]) if t not in visual]
+    ranks = {t: 10 * (k + 1) for k, t in enumerate(dict.fromkeys(visual + later))}
+
     fig = go.Figure()
-    for tech in transposed.columns:
-        series = transposed[tech]
-        color = resolve_tech_color(str(tech), palette)
-        if signed:
+    shown: set = set()
+    for year in years:
+        for tech in _largest_first(data[year]):
+            value = float(data.at[tech, year])
             fig.add_trace(
                 go.Bar(
-                    x=years,
-                    y=series.where(series > 0, 0.0),
-                    name=tech,
-                    marker_color=color,
-                    legendgroup=tech,
+                    x=[year],
+                    y=[value],
+                    name=str(tech),
+                    marker_color=resolve_tech_color(str(tech), palette),
+                    legendgroup=str(tech),
+                    legendrank=ranks[tech],
+                    showlegend=tech not in shown,
                     hovertemplate="%{y:.3g}",
                 )
             )
-            if (series < 0).any():
-                fig.add_trace(
-                    go.Bar(
-                        x=years,
-                        y=series.where(series < 0, 0.0),
-                        name=tech,
-                        marker_color=color,
-                        legendgroup=tech,
-                        showlegend=False,
-                        hovertemplate="%{y:.3g}",
-                    )
-                )
-        else:
-            fig.add_trace(
-                go.Bar(
-                    x=years,
-                    y=series,
-                    name=tech,
-                    marker_color=color,
-                    hovertemplate="%{y:.3g}",
-                )
-            )
+            shown.add(tech)
     fig.update_layout(
         title=title or None,
         barmode="relative" if signed else "stack",
@@ -578,8 +620,48 @@ def stacked_bar(
         legend_title_text="",
         margin={"l": 60, "r": 30, "t": 60 if title else 30, "b": 50},
         xaxis={"tickmode": "array", "tickvals": years, "title": ""},
+        legend={"traceorder": "normal"},
     )
+    if totals:
+        add_bar_totals(fig, data, unit)
     return fig
+
+
+#: colour of the bar totals (the page's text colour)
+TOTAL_COLOR = "#1a1a1a"
+
+
+def _fmt_total(value: float) -> str:
+    """``1 234``, ``56.7``, ``0.42``: three significant figures at most below 100."""
+    size = abs(value)
+    decimals = 0 if size >= 100 else 1 if size >= 10 else 2
+    return f"{value:,.{decimals}f}".replace(",", "\u202f")
+
+
+def add_bar_totals(fig: go.Figure, data: pd.DataFrame, unit: str = "") -> None:
+    """Write the sum of each stacked bar above it (tech × year ``data``).
+
+    The label sits on top of the positive stack and gives the net sum (credits
+    below the axis count negatively). Two traces without legend or hover: the
+    labels, and an invisible point 12 % higher that gives them room under
+    autorange (a fixed axis range would not follow the dropdown of
+    :func:`combine_charts`).
+    """
+    values = data.astype(float).fillna(0.0)
+    years = [str(c) for c in values.columns]
+    top = values.clip(lower=0.0).sum().to_numpy()
+    net = values.sum().to_numpy()
+    short = strip_markup(unit).split("/")[0].strip()
+    text = [f"<b>{_fmt_total(v)}</b>" + (f" {short}" if short else "") for v in net]
+    common = {"x": years, "showlegend": False, "hoverinfo": "skip", "name": "Total"}
+    fig.add_trace(go.Scatter(
+        y=top, mode="text", text=text, textposition="top center",
+        textfont={"size": FONT_SIZE + 1, "color": TOTAL_COLOR}, cliponaxis=False,
+        **common,
+    ))
+    fig.add_trace(go.Scatter(
+        y=[t * 1.12 for t in top], mode="markers", marker={"opacity": 0}, **common,
+    ))
 
 
 #: Sequential shades used for one-trace-per-horizon charts, oldest first.
@@ -620,6 +702,7 @@ def grouped_bar(
     data = data.loc[data.notna().any(axis=1)]
     if data.empty:
         return None
+    data = order_by_first_horizon(data)
     techs = [str(i) for i in data.index]
     years = [str(c) for c in data.columns]
     fig = go.Figure()

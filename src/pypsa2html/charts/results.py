@@ -29,6 +29,7 @@ from .base import (
     FONT_SIZE,
     add_chart_data,
     grouped_bar,
+    order_by_first_horizon,
     resolve_tech_color,
     stacked_bar,
     tech_color_map,
@@ -103,6 +104,7 @@ _STORAGE_GROUPS: list[list[str]] = [
     ["Grid-scale battery"],
     ["Thermal Energy Storage"],
     ["Gas storage"],
+    ["Methanol storage"],
 ]
 
 
@@ -289,7 +291,11 @@ def _faceted_capacity_chart(
             col_idx = i + 1 if i < cols else i - cols + 1
         stack_panel = titles[i] in stacked
 
-        for tech in _expand_capacity_group(tech_group, data.index):
+        techs = list(_expand_capacity_group(tech_group, data.index))
+        present = [t for t in techs if t in data.index]
+        ranked = list(order_by_first_horizon(data.loc[present, years]).index) if present else []
+        techs = ranked + [t for t in techs if t not in data.index]
+        for tech in techs:
             if tech in data.index:
                 series = data.loc[tech, years]
             elif fill_missing:
@@ -334,17 +340,25 @@ def _faceted_capacity_chart(
     return fig
 
 
+def _with_reference(ctx, node: str, kind: str):
+    """:func:`capacity_table` with the statistics year in front, when configured."""
+    from .. import reference
+
+    return reference.prepend_columns(ctx, node, f"capacity.{kind}",
+                                     capacity_table(ctx, node, kind))
+
+
 def capacities(ctx, node: str, section) -> go.Figure | None:
     """Stacked bar of all power capacities (full technology list)."""
     return _bar(
-        ctx, node, section, capacity_table(ctx, node, "power"),
+        ctx, node, section, _with_reference(ctx, node, "power"),
         signed=False, scale=_CAPACITY_SCALE,
     )
 
 
 def capacities_by_tech(ctx, node: str, section) -> go.Figure | None:
     """Faceted panels for the curated technology groups (legacy layout)."""
-    table = capacity_table(ctx, node, "power")
+    table = _with_reference(ctx, node, "power")
     if table is None or table.empty:
         logger.warning("section %s: nothing to plot for node %s", section.id, node)
         return None
@@ -362,7 +376,7 @@ def capacities_by_tech(ctx, node: str, section) -> go.Figure | None:
 def storage_capacities(ctx, node: str, section) -> go.Figure | None:
     """Stacked bar of all storage capacities."""
     return _bar(
-        ctx, node, section, capacity_table(ctx, node, "storage"),
+        ctx, node, section, _with_reference(ctx, node, "storage"),
         signed=False, scale=_CAPACITY_SCALE,
     )
 
@@ -377,14 +391,17 @@ def ccs_capacities(ctx, node: str, section) -> go.Figure | None:
 
 def storage_capacities_by_tech(ctx, node: str, section) -> go.Figure | None:
     """Faceted panels for battery / TES / gas storage (legacy layout)."""
-    table = capacity_table(ctx, node, "storage")
+    table = _with_reference(ctx, node, "storage")
     if table is None or table.empty:
         logger.warning("section %s: nothing to plot for node %s", section.id, node)
         return None
     add_chart_data(ctx, node, section.title, section.unit, table.T)
+    # methanol storage only where the run has it (PyPSA-Eur sector runs)
+    groups = [g for g in _STORAGE_GROUPS
+              if g != ["Methanol storage"] or "Methanol storage" in table.index]
     return _faceted_capacity_chart(
         table,
-        _STORAGE_GROUPS,
+        groups,
         unit=section.unit,
         shared_y=False,
         height=500,
@@ -564,9 +581,12 @@ def storage_cycles_by_tech(ctx, node: str, section) -> go.Figure | None:
         logger.warning("section %s: nothing to plot for node %s", section.id, node)
         return None
     add_chart_data(ctx, node, section.title, section.unit, table.T)
+    # methanol storage only where the run has it (PyPSA-Eur sector runs)
+    groups = [g for g in _STORAGE_GROUPS
+              if g != ["Methanol storage"] or "Methanol storage" in table.index]
     return _faceted_capacity_chart(
         table,
-        _STORAGE_GROUPS,
+        groups,
         unit=section.unit,
         scale=1.0,
         shared_y=False,
@@ -585,7 +605,7 @@ def sectoral_demands(ctx, node: str, section) -> go.Figure | None:
     groups = table.attrs.get("groups")
     if groups is None or groups.empty:
         return stacked_bar(
-            table, tech_color_map(), unit=section.unit, title="", signed=False
+            table, tech_color_map(), unit=section.unit, title="", signed=False, totals=True
         )
 
     figures: list[tuple[str, go.Figure]] = []
@@ -595,12 +615,13 @@ def sectoral_demands(ctx, node: str, section) -> go.Figure | None:
         sub = table.loc[table.index.intersection(sectors)]
         if sub.empty:
             continue
-        fig = stacked_bar(sub, colors, unit=section.unit, title=group, signed=False)
+        fig = stacked_bar(sub, colors, unit=section.unit, title=group, signed=False,
+                          totals=True)
         if fig is not None:
             figures.append((group, fig))
     if not figures:
         return stacked_bar(
-            table, colors, unit=section.unit, title="", signed=False
+            table, colors, unit=section.unit, title="", signed=False, totals=True
         )
     if len(figures) == 1:
         return figures[0][1]

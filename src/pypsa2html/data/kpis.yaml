@@ -42,23 +42,40 @@ kpis:
      source: indicator, field: ghg_sector_cum, unit: MtCO2eq, better: lower}
 
   # -- carbon capture ------------------------------------------------------------
+  # info_sources: an info icon lists the processes each line counts (user, 2026-12-03)
+  # The lines balance (user, 2026-12-03): captured + imported by pipeline = sent to
+  # storage + used in synthetic fuels + exported by pipeline (every edge of the
+  # CO2 store node). Pipeline imports are not a capture: out of the total.
   - {id: co2_captured, group: Carbon capture, label: CO2 captured,
-     source: flow, kind: co2, rows: ["*>stm>*"], unit: MtCO2/year}
+     source: flow, kind: co2, rows: ["*>stm>*"], exclude: ["co2imp_ghg>stm>*"],
+     unit: MtCO2/year, info_sources: true,
+     description: "CO2 captured into the CO2 store (captured + imported = sent to storage + used + exported):"}
   - {id: co2_captured_process, group: Carbon capture, label: "  of which industrial process emissions",
-     source: flow, kind: co2, rows: ["pro_ghg>stm>*"], unit: MtCO2/year}
-  - {id: co2_captured_fossil, group: Carbon capture, label: "  of which fossil fuels",
-     source: flow, kind: co2, rows: ["gas_ghg>stm>*", "col_ghg>stm>*", "oil_ghg>stm>*", "wst_ghg>stm>*"],
-     unit: MtCO2/year}
+     source: flow, kind: co2, rows: ["pro_ghg>stm>*"], unit: MtCO2/year, info_sources: true}
+  # capture on the gas bus counts whatever the gas origin (fossil, biomethane,
+  # synthetic): the methane pool is not split by origin
+  - {id: co2_captured_fossil, group: Carbon capture,
+     label: "  of which methane (any origin) and non-renewable waste",
+     source: flow, kind: co2,
+     rows: ["gas_ghg>stm>*", "col_ghg>stm>*", "oil_ghg>stm>*", "wst_ghg>stm>*", "iwf_ghg>stm>*"],
+     unit: MtCO2/year, info_sources: true,
+     description: "Capture on fossil, biogenic or synthetic methane alike (the gas bus is one pool), and on non-renewable waste:"}
   - {id: co2_captured_biogenic, group: Carbon capture, label: "  of which biomass and biogas",
      source: flow, kind: co2, rows: ["bm_ghg>stm>*", "bmc_ghg>stm>*", "blg_ghg>stm>*"],
-     unit: MtCO2/year}
+     unit: MtCO2/year, info_sources: true}
   - {id: co2_captured_dac, group: Carbon capture, label: "  of which direct air capture",
-     source: flow, kind: co2, rows: ["atm>stm>*"], unit: MtCO2/year}
+     source: flow, kind: co2, rows: ["atm>stm>*"], unit: MtCO2/year, info_sources: true}
+  - {id: co2_imported, group: Carbon capture, label: CO2 imported by pipeline,
+     source: flow, kind: co2, rows: ["co2imp_ghg>stm>*"], unit: MtCO2/year,
+     description: "CO2 received from other regions of the model through CO2 pipelines"}
   - {id: co2_sequestered, group: Carbon capture, label: CO2 sent to storage,
      source: flow, kind: co2, rows: ["stm>seq>*"], unit: MtCO2/year}
   - {id: co2_utilised, group: Carbon capture, label: CO2 used in synthetic fuels,
      source: flow, kind: co2, rows: ["stm>met_ghg>*", "stm>oil_ghg>*", "stm>gas_ghg>*"],
      unit: MtCO2/year}
+  - {id: co2_exported, group: Carbon capture, label: CO2 exported by pipeline,
+     source: flow, kind: co2, rows: ["stm>co2exp_ghg>*"], unit: MtCO2/year,
+     description: "CO2 sent to other regions of the model through CO2 pipelines"}
 
   # -- energy ----------------------------------------------------------------------
   - {id: fec_total, group: Energy, label: Final energy consumption,

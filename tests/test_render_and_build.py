@@ -327,6 +327,22 @@ def test_build_site_writes_pages_summary_and_index(minimal_config):
     assert not cfg.compare_dir().exists()
 
 
+def test_build_site_only_nodes_writes_just_those_nodes(minimal_config):
+    """`--node` rewrites the pages of the given nodes, no summary, no other node."""
+    from pypsa2html.build import build_site
+    from pypsa2html.cli import build_parser
+
+    args = build_parser().parse_args(["build", "-c", "x.yaml", "--node", "AA"])
+    assert args.only_nodes == ["AA"]
+    cfg = load_config(minimal_config)
+    report = build_site(cfg, only_nodes=["AA"], only_pages=["emissions"])
+    pages = [p.name for p in report.written if p.name != "index.html"]
+    assert pages == ["AA_emissions_demo.html"]
+    assert not report.summaries
+    with pytest.raises(ValueError, match="unknown node"):
+        build_site(cfg, only_nodes=["ZZ"])
+
+
 def test_build_site_rejects_an_unknown_scenario(minimal_config):
     from pypsa2html.build import build_site
 

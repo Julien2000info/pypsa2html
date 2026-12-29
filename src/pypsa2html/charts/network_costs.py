@@ -253,8 +253,17 @@ def transmission(ctx, node: str, section) -> Html | None:
     figures: list[tuple[str, go.Figure]] = []
     blocks: list[str] = []
 
+    bwide = branch_wide(branches, years) if branches is not None else pd.DataFrame()
+    memos: list[Row] = []
     if table is not None:
-        rows, info = _tariff_rows(wide(table, years), label)
+        rows, info = _tariff_rows(wide(table, years), label, spec.tariff_area)
+        totals = bwide
+        if branches is None:
+            # study-wide node: no split by neighbour, but the tariff view still
+            # needs the model's new branches (every branch inside, in full)
+            every = branch_costs(ctx, node, study_wide=True)
+            totals = branch_wide(every, years) if every is not None else pd.DataFrame()
+        rows, memos = _model_branch_layers(rows, totals, years, label)
         elec = [r for r in rows if r.network == "electricity"]
         other = [r for r in rows if r.network != "electricity"]
         if elec:
@@ -265,7 +274,7 @@ def transmission(ctx, node: str, section) -> Html | None:
                            pd.DataFrame({r.label: r.values for r in elec}))
             blocks.append(
                 f"<h3>Electricity transmission: what {html.escape(label)} pays</h3>"
-                + _table(elec, years, total_label="Total electricity transmission",
+                + _table(elec, years, memos=memos, total_label="Total electricity transmission",
                          show_where=True, extra=_not_modelled_row(years, label))
                 + "".join(f"<p class='p2h-note'>{html.escape(t)}</p>"
                           for t in info.get("electricity", []))
@@ -281,7 +290,6 @@ def transmission(ctx, node: str, section) -> Html | None:
                 + "</details>"
             )
 
-    bwide = branch_wide(branches, years) if branches is not None else pd.DataFrame()
     colors = _neighbour_colors(bwide)
     branch_blocks: list[str] = []
     for network in BRANCH_ORDER:
@@ -306,18 +314,49 @@ def transmission(ctx, node: str, section) -> Html | None:
         blocks.append(
             f"<details><summary><b>Links between {html.escape(label)} and its "
             "neighbouring nodes, by neighbour (model cost, 50/50)</b></summary>"
-            + _branch_note(label, table is not None)
+            + _branch_note(label, table is not None, spec.tariff_area)
             + "".join(branch_blocks)
             + "</details>"
         )
     fig = combine_charts(figures, menu_title="View")
-    notes = _transmission_note(label, table is not None)
+    notes = _transmission_note(label, table is not None, spec.tariff_area)
     segment = _segment_line(ctx, spec, "tran", years) if table is not None else ""
     return Html(figure_to_html(fig, plotly=ctx.config.output.plotly) + notes
                 + "".join(blocks) + segment)
 
 
-def _tariff_rows(pivot: pd.DataFrame, label: str) -> tuple[list[Row], dict[str, list[str]]]:
+def _model_branch_layers(rows: list[Row], bwide: pd.DataFrame, years: list[str],
+                         label: str) -> tuple[list[Row], list[Row]]:
+    """Complete the tariff view from the networks where the table leaves it open.
+
+    A table with only the existing grid (EU28: the TSO tariffs per country) gets the
+    new electricity branches from the solved network (50/50, internal branches of a
+    group in full) as its increment, and the model's own valuation of the existing
+    branches as a memo line (shown, not added: the calibrated line replaces it).
+    """
+    memos: list[Row] = []
+    if bwide is None or bwide.empty or "electricity" not in bwide.index.get_level_values("network"):
+        return rows, memos
+    sub = bwide.xs("electricity", level="network")
+    status = sub.index.get_level_values("status")
+    if not any(r.network == "electricity" and r.status == "new" for r in rows):
+        new = sub.loc[status == "new"].sum().reindex(years).fillna(0.0)
+        if (new.abs() > 1e-9).any():
+            rows.append(Row(label="New lines and interconnections between nodes",
+                            status="new", color="#e46c0a", values=new,
+                            source=SOURCE["direct"], network="electricity",
+                            where="Branches with an end in " + label))
+    old = sub.loc[status == "existing"].sum().reindex(years).fillna(0.0)
+    if (old.abs() > 1e-9).any():
+        memos.append(Row(label="Model valuation of the existing branches (replaced by the "
+                         "first line)", status="memo", color="#bfbfbf", values=old,
+                         source=SOURCE["direct"], network="electricity",
+                         where="Branches with an end in " + label))
+    return rows, memos
+
+
+def _tariff_rows(pivot: pd.DataFrame, label: str,
+                 area: str = "Belgian") -> tuple[list[Row], dict[str, list[str]]]:
     """The views the cost-segment chart sums: tariff for electricity and gas,
     direct (50/50) for the hydrogen and CO2 pipelines, which have no
     regulated owner."""
@@ -370,7 +409,7 @@ def _tariff_rows(pivot: pd.DataFrame, label: str) -> tuple[list[Row], dict[str, 
         if mask.any():
             share = pivot.loc[mask].iloc[0]
             info.setdefault(_TRANSMISSION_NETWORK[network], []).append(
-                f"{label}'s share of Belgian {name} offtake, used for the tariff view: "
+                f"{label}'s share of {area} {name} offtake, used for the tariff view: "
                 + ", ".join(f"{y}: {100 * v:.1f} %" for y, v in share.items())
                 + "."
             )
@@ -419,21 +458,21 @@ def _not_modelled_row(years: Sequence[str], label: str) -> str:
         "<tr class='p2h-muted-row'><td>Electricity: reinforcement of the grid inside "
         f"{html.escape(label)}</td><td>New</td><td>Inside {html.escape(label)}</td>"
         "<td>One bus per region: no internal grid in the model. The existing internal "
-        "grid is in the first line, at its 2025 regulated cost.</td>"
+        "grid is in the first line, at its 2025 cost.</td>"
         f"{cells}</tr>"
     )
 
 
-def _transmission_note(label: str, has_tariff: bool) -> str:
+def _transmission_note(label: str, has_tariff: bool, area: str = "Belgian") -> str:
     if has_tariff:
         return (
             "<p class='p2h-note'><b>How to read this.</b> The first view is what "
             f"{html.escape(label)}'s users pay for <i>electricity</i> transmission. "
-            "The tariff is national: the existing regulated grid is charged to "
-            f"{html.escape(label)} in proportion to its share of Belgian offtake, "
+            f"The tariff is national: the existing regulated grid is charged to "
+            f"{html.escape(label)} in proportion to its share of {html.escape(area)} offtake, "
             "and that one line covers both the grid inside the region (not "
-            "modelled) and the existing interconnectors. The new interconnections "
-            "the model builds between Belgian nodes are charged the same way. "
+            "modelled) and the existing interconnectors. The new lines and "
+            "interconnections the model builds are added at model cost. "
             "Hatched = new capacity decided by the model; solid = existing. The "
             "other views split the model cost of every branch between the node "
             "and its neighbours, by neighbour. Gas transmission and the H\u2082 and "
@@ -448,7 +487,7 @@ def _transmission_note(label: str, has_tariff: bool) -> str:
     )
 
 
-def _branch_note(label: str, has_tariff: bool) -> str:
+def _branch_note(label: str, has_tariff: bool, area: str = "Belgian") -> str:
     text = (
         "<p class='p2h-note'>Each branch connecting two nodes is charged half to "
         "each end, at the annuity of the horizon. <i>Existing</i> is the capacity "
@@ -459,8 +498,7 @@ def _branch_note(label: str, has_tariff: bool) -> str:
             " The existing electricity and gas branches belong to the regulated "
             "grids, so they are already inside the tariff view's existing-grid "
             "lines: they are shown here for transparency, not to be added. The new "
-            f"branches are the model's decisions; their cost is charged to {html.escape(label)} "
-            "in the tariff view through the Belgian offtake share."
+            "branches are the model's decisions, at model cost."
         )
     return text + "</p>"
 

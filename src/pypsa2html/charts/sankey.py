@@ -88,6 +88,31 @@ def _band_x(positions: pd.Series, spec: object) -> float | None:
     return None if value is None or pd.isna(value) else float(value)
 
 
+#: ``output.sankey_merge_trade``: node codes drawn as another node (the EU-wide
+#: pools as imports / exports; on the carbon Sankey, pipeline gas with the rest).
+TRADE_MERGE = {
+    "eupi": "imp",
+    "eupe": "exp",
+    "eupi_ghg": "cimp_ghg",
+    "gimp_ghg": "cimp_ghg",
+    "eupe_ghg": "cexp_ghg",
+    "gexp_ghg": "cexp_ghg",
+}
+
+
+def merge_trade(flows: pd.DataFrame) -> pd.DataFrame:
+    """``flows`` with the :data:`TRADE_MERGE` nodes renamed and their edges summed."""
+    if flows is None or flows.empty:
+        return flows
+    columns = pd.MultiIndex.from_tuples(
+        [(TRADE_MERGE.get(s, s), TRADE_MERGE.get(t, t), k) for s, t, k in flows.columns],
+        names=flows.columns.names,
+    )
+    merged = flows.copy()
+    merged.columns = columns
+    return merged.T.groupby(level=[0, 1, 2], sort=False).sum().T
+
+
 def sankey(
     ctx,
     flows: pd.DataFrame,
@@ -97,11 +122,13 @@ def sankey(
     title: str = "",
     bands: Sequence[tuple[object, str]] = (),
     pad: int = 8,
+    min_value: pd.Series | None = None,
 ) -> go.Figure | None:
     """One Sankey per horizon, behind a slider.
 
     ``flows`` has ``(Source, Target, Type)`` columns and integer years as its
-    index -- the shape :mod:`pypsa2html.indicators` produces.
+    index -- the shape :mod:`pypsa2html.indicators` produces. ``min_value``
+    (per year, in the flows' unit) hides smaller links.
     """
     if flows is None or flows.empty or not len(flows.columns):
         logger.warning("no flows to draw a Sankey from")
@@ -111,6 +138,9 @@ def sankey(
     decimals = getattr(ctx.config.project, "decimals", 3)
     values = flows.round(decimals)
     values = values.where(values.abs() >= MIN_LINK, 0.0)
+    if min_value is not None:
+        floor = min_value.reindex(values.index).fillna(0.0)
+        values = values.where(values.abs().ge(floor, axis=0), 0.0)
 
     links = values.T
     links.insert(0, "Label", _link_labels(processes).reindex(links.index).fillna("").to_numpy())
@@ -229,19 +259,27 @@ def sankey(
 # Manifest builders
 # ---------------------------------------------------------------------------
 
+def _merge(ctx) -> bool:
+    return bool(getattr(ctx.config.output, "sankey_merge_trade", False))
+
+
 def energy(ctx, node: str, section) -> go.Figure | None:
     """The energy-flow Sankey (manifest section ``sankey_energy``)."""
     data = indicators.for_node(ctx, node)
     if data is None:
         return None
+    share = float(getattr(ctx.config.output, "sankey_min_share", 0.0) or 0.0)
+    floor = data.fec_carrier.sum(axis=1) * share if share > 0 else None
+    flows = merge_trade(data.flows_sankey) if _merge(ctx) else data.flows_sankey
     return sankey(
         ctx,
-        data.flows,
+        flows,
         ctx.taxonomy.processes_energy,
         unit=section.unit or "TWh/year",
         title=section.title,
         bands=ENERGY_BANDS,
         pad=8,
+        min_value=floor,
     )
 
 
@@ -250,12 +288,20 @@ def carbon(ctx, node: str, section) -> go.Figure | None:
     data = indicators.for_node(ctx, node)
     if data is None:
         return None
+    share = float(getattr(ctx.config.output, "sankey_min_share", 0.0) or 0.0)
+    floor = None
+    if share > 0:
+        targets = data.flows_co2.columns.get_level_values("Target")
+        gross = data.flows_co2.loc[:, targets.isin(["atm", "stm"])].clip(lower=0).sum(axis=1)
+        floor = gross * share
+    flows = merge_trade(data.flows_co2) if _merge(ctx) else data.flows_co2
     return sankey(
         ctx,
-        data.flows_co2,
+        flows,
         ctx.taxonomy.processes_carbon,
         unit=section.unit or "MtCO2",
         title=section.title,
         bands=CARBON_BANDS,
         pad=25,
+        min_value=floor,
     )

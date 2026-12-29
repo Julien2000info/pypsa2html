@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import reference
 from .config import Config
 from .context import BuildContext, build_context
 from .pages import Manifest, Page, Section, load_manifest
@@ -109,6 +110,7 @@ def _build_section(ctx: BuildContext, node, section: Section) -> RenderedSection
     builder = resolve_builder(section.builder)
     if builder is None:
         return missing_section(section, f"builder '{section.builder}' is not implemented yet")
+    reference.take_used(ctx)  # forget what an earlier section drew
     try:
         result = builder(ctx, node.code, section)
     except Exception as exc:  # a broken chart must not sink the report
@@ -117,6 +119,12 @@ def _build_section(ctx: BuildContext, node, section: Section) -> RenderedSection
 
     if result is None:
         return None
+    used = reference.take_used(ctx)
+    note = ""
+    if used:
+        if not hasattr(result, "__html__") and not isinstance(result, str):
+            reference.mark_figure(ctx, result)
+        note = reference.note_html(ctx, node.code, used)
     # A builder returns either a plotly Figure or already-rendered HTML
     # (charts.base.Html, or anything exposing __html__ / being a str).
     if hasattr(result, "__html__"):
@@ -129,7 +137,7 @@ def _build_section(ctx: BuildContext, node, section: Section) -> RenderedSection
         id=section.id,
         title=section.title,
         body=body,
-        description=_narrative(ctx.config, section.id, node.code),
+        description=_narrative(ctx.config, section.id, node.code) + note,
     )
 
 
@@ -150,6 +158,7 @@ def render_site(
     report: BuildReport,
     report_name: str,
     only_pages: list[str] | None = None,
+    only_nodes: list[str] | None = None,
     render_kwargs=None,
 ) -> None:
     """Build every page of ``manifest`` for every node of ``ctx`` into ``out_dir``.
@@ -158,9 +167,14 @@ def render_site(
     :class:`~pypsa2html.context.BuildContext` or a
     :class:`~pypsa2html.compare.CompareContext`, ``file_tag`` the last part
     of every file name.  ``only_pages`` skips writing other pages, but the
-    left nav still lists the full ``manifest``.
+    left nav still lists the full ``manifest``; ``only_nodes`` likewise skips
+    the pages of other nodes (the nav still lists every node).  Shared pages
+    are not filtered by node.
     """
     config = ctx.config
+    from .charts import base as _chart_base
+
+    _chart_base.BAR_MIN_SHARE = float(getattr(config.output, "bar_min_share", 0.02))
     if only_pages:
         unknown = [p for p in only_pages if p not in manifest.ids]
         if unknown:
@@ -168,7 +182,29 @@ def render_site(
                 f"--only refers to unknown page(s) {unknown}. Valid: {manifest.ids}"
             )
     write_ids = set(only_pages) if only_pages else None
+    if only_nodes:
+        codes = {n.code for n in ctx.nodes}
+        unknown = [c for c in only_nodes if c not in codes]
+        if unknown:
+            raise ValueError(f"--node refers to unknown node(s) {unknown}. Valid: {sorted(codes)}")
+    write_nodes = set(only_nodes) if only_nodes else None
     shared_done: set[str] = set()
+    # `output.aggregate_pages`: scenario pages built for groups and the
+    # study-wide sum only; a real node's nav points at its country group.
+    aggregate_pages = {
+        p.id for p in manifest
+        if p.site == "scenario" and (
+            p.id in set(getattr(config.output, "aggregate_pages", []) or [])
+            or not getattr(config.output, "real_node_pages", True)
+        )
+    }
+    parents = parent_nodes(ctx.nodes) if aggregate_pages else {}
+    # `output.page_nodes`: scenario pages built for the listed nodes only.
+    page_nodes = {
+        str(k): [str(c) for c in v]
+        for k, v in (getattr(config.output, "page_nodes", None) or {}).items()
+        if v
+    }
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for page in manifest:
@@ -181,6 +217,12 @@ def render_site(
         shared = page.shared and (config.output.shared_maps or page.id != "maps")
         for node in ctx.nodes:
             if shared and page.id in shared_done:
+                continue
+            if page.id in aggregate_pages and not node.aggregate:
+                continue
+            if page.id in page_nodes and node.code not in page_nodes[page.id]:
+                continue
+            if write_nodes is not None and not shared and node.code not in write_nodes:
                 continue
 
             sections: list[RenderedSection] = []
@@ -210,6 +252,9 @@ def render_site(
                 project=config.project,
                 plotly=config.output.plotly,
                 file_tag=file_tag,
+                aggregate_pages=aggregate_pages,
+                parents=parents,
+                page_nodes=page_nodes,
                 **extra,
             )
             path = out_dir / page.filename(node.code, file_tag)
@@ -220,6 +265,27 @@ def render_site(
             if shared:
                 shared_done.add(page.id)
                 break
+
+
+def parent_nodes(nodes) -> dict[str, str]:
+    """Each real node's smallest group (its country), else the study-wide node.
+
+    Used by ``output.aggregate_pages``: a page built only for groups is
+    reached from a real node through the group that contains it.
+    """
+    nodes = list(nodes)
+    groups = [n for n in nodes if n.aggregate and n.members]
+    study_wide = next((n.code for n in nodes if n.aggregate and n.members is None), None)
+    out: dict[str, str] = {}
+    for node in nodes:
+        if node.aggregate:
+            continue
+        containing = [g for g in groups if node.code in g.members]
+        if containing:
+            out[node.code] = min(containing, key=lambda g: len(g.members)).code
+        elif study_wide is not None:
+            out[node.code] = study_wide
+    return out
 
 
 def _scenario_render_kwargs(config: Config):
@@ -244,6 +310,7 @@ def build_scenario(
     ctx: BuildContext | None = None,
     report: BuildReport | None = None,
     only_pages: list[str] | None = None,
+    only_nodes: list[str] | None = None,
     summary: bool | None = None,
 ) -> BuildReport:
     """Build every page for every node of one scenario, then its summary.
@@ -276,12 +343,15 @@ def build_scenario(
         report=report,
         report_name=scenario_name,
         only_pages=only_pages,
+        only_nodes=only_nodes,
         render_kwargs=_scenario_render_kwargs(config),
     )
 
     report_graph_imbalances(config, ctx, out_dir, scenario_name)
 
-    write = summary if summary is not None else (config.summary.enabled and not only_pages)
+    write = summary if summary is not None else (
+        config.summary.enabled and not only_pages and not only_nodes
+    )
     if write:
         path = write_scenario_summary(config, ctx)
         if path is not None:
@@ -368,6 +438,7 @@ def build_site(
     scenarios: list[str] | None = None,
     manifest: Manifest | None = None,
     only_pages: list[str] | None = None,
+    only_nodes: list[str] | None = None,
     compare: bool | None = None,
 ) -> BuildReport:
     """Build one report per scenario, then -- for several -- the comparison.
@@ -406,7 +477,7 @@ def build_site(
                     report.summaries.append(path)
                 continue
             build_scenario(config, name, manifest=manifest, report=report,
-                           only_pages=only_pages)
+                           only_pages=only_pages, only_nodes=only_nodes)
             # A scenario's networks are not needed by the next one: the
             # comparison reads summaries.  Releasing them here is what keeps a
             # many-scenario build at one scenario's memory.
@@ -421,7 +492,7 @@ def build_site(
         if wanted == "auto":
             wanted = len(built) >= 2 or bool(config.sensitivities and not scenarios)
         compare_index = None
-        if wanted and not only_pages:
+        if wanted and not only_pages and not only_nodes:
             from .compare import compare_site
 
             compare_report = compare_site(config, names=built if scenarios else None)

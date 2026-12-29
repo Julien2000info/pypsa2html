@@ -18,6 +18,13 @@ model:
   planning_horizons: null   # null = discover from the files on disk
   base_year: null           # e.g. 2020 to merge an exogenous historical column
   base_year_source: null    # path template for that column, relative to root
+  # Statistics year drawn in front of the horizons, read from a long table in the
+  # summary.csv format (node, table, row, year, value, unit[, source]); only the
+  # tables in the file get the column. Off unless both year and file are set.
+  reference:
+    year: null
+    file: null              # relative to root
+    label: statistics
   flow_threshold: 0.1       # TWh (Mt for CO2); flows below this are dropped
   # Solved .nc files kept in RAM, process-wide (all scenarios of the build).
   # null = default of 24 (no reloading). A small bound (e.g. 2) caps RAM at about
@@ -66,7 +73,7 @@ output:
   # scenario's own results (csvs/, graphs/, networks/). Without it, all
   # scenarios share one folder (file names carry the scenario).
   dir: "{scenario}/html"
-  pages: [key_figures, emissions, sankeys, fec, demands, heat, costs, capacities, dispatch, maps]
+  pages: [key_figures, emissions, sankeys, fec, supply, demands, heat, costs, capacities, dispatch, maps]
   shared_maps: true     # one maps page for the whole site, not one per node
   plotly: cdn           # 'cdn' (small pages, needs network) or 'inline' (offline)
   chart_data: true      # also write ChartData_<node>.xlsx
@@ -74,6 +81,20 @@ output:
   # Link from every scenario page to the comparison report: relative to the
   # scenario's output directory (e.g. ../../../compare/index.html) or a URL.
   compare_url: null
+  # Pages built only for groups and the study-wide sum, not per model node
+  # (e.g. [key_figures, emissions, sankeys] when the nodes are bidding zones).
+  aggregate_pages: []
+  # false: no page (and no summary row) for single model nodes, only for groups
+  # and the study-wide sum.
+  real_node_pages: true
+  # Pages built only for the listed nodes, e.g. {supply: [EU]}; other nodes link
+  # to the first one.
+  page_nodes: {}
+  # Sankeys: hide links below this share of the region's final energy consumption
+  # (energy Sankey) or gross carbon, emitted + captured (carbon Sankey); 0 = off.
+  sankey_min_share: 0.0
+  # Sankeys: EU pools (and pipeline gas carbon) drawn as plain imports / exports.
+  sankey_merge_trade: false
 
 # The per-scenario summary files the comparison reads.
 summary:
@@ -118,6 +139,28 @@ plots: {}
 #       default: "<p>...</p>"
 #       BEWAL:   "<p>Wallonia-specific ...</p>"
 texts:
+  ghg_by_sector_net:
+    default: >
+      <b>Net</b> view, as in the national inventories (IPCC 2006 Guidelines, Vol. 2,
+      ch. 1): CO2 from burnt biomass, biogas and bio-liquids is not counted. The chart
+      above books it in the sector that burns the fuel (gross) and the carbon the
+      biomass took up as separate negative areas; here that credit is moved onto the
+      burning sectors: in full for biomass burnt directly, and for the pooled fuels
+      (gas, oil, methanol) in proportion to each sector's use of the pool, up to the
+      bio carbon that entered the region's pool. What remains negative is biogenic
+      carbon taken up but not re-emitted in the region (captured, kept in products or
+      leaving in fuels). Synthetic fuels and carbon-neutral imports are unchanged. The
+      total is the same as above; the 2025 column is the inventory itself.
+  electricity_uses:
+    default: >
+      Where the electricity goes, read on the network balance. The bottom five groups
+      are the electricity demands of the <i>Demands</i> chart; above them, what the energy
+      system itself draws: electrolysis, heat pumps and resistive heaters (their heat is
+      in the heat charts), ammonia and synthetic fuels, carbon capture, pipeline
+      compression; then the losses: storage (charge minus discharge), the distribution
+      grid and the transmission lines (for a region, its net exports as well). The
+      diamond is the generation (storage discharge and imports excluded); the open
+      diamond, in a net importing region, the generation plus the net imports.
   # Library default for the grouped cost chart; a project's own `texts:`
   # entry for the same section id replaces it.
   clustered_costs:
@@ -131,6 +174,30 @@ texts:
       <b>Power Plants</b>: solar, wind, nuclear, hydro, CHP and biomass supply.
       <b>Fossil fuels &amp; imports</b>: fossil fuels and fossil power plants,
       and electricity and hydrogen imports.
+  key_figures_res_share:
+    default: >
+      Eurostat SHARES method (Renewable Energy Directive, as amended by (EU) 2023/2413,
+      Art. 7): renewable electricity generated in the region, minus the electricity used
+      to make hydrogen and e-fuels, plus the renewable part of every other final carrier
+      (solid biomass, solar thermal, ambient heat of heat pumps, renewable district heat,
+      biomethane, biofuels, hydrogen and e-fuels at the renewable share of the electricity
+      that made them), over gross final energy consumption (energy uses: feedstocks, including the ammonia and methanol of industry, are out; electricity and
+      heat with their network losses; international maritime only its renewable fuels;
+      aviation counted for at most 6.18 %). No multipliers. Wind and hydro are not
+      normalised (one weather year). The second bar is the renewable share of electricity
+      (RES-E): generation in the region over gross electricity consumption (imports in,
+      exports out); above 100 % in a net exporter of renewable electricity.
+      The 2025 bars are Eurostat's provisional results (dataset nrg_ind_ren), which
+      differ in method from the model years: Eurostat normalises wind and hydro over
+      several years; it counts only biofuels and biomass that meet the RED
+      sustainability criteria (the model counts all of them) and only RFNBOs that meet
+      the delegated-act rules (the model uses the region's RES-E share); it counts heat
+      pumps' ambient heat with default seasonal performance factors and a minimum
+      threshold (the model uses its modelled COPs); domestic navigation is in
+      Eurostat's denominator in full (the model books it with maritime bunkers, so only
+      its renewable fuels count); Eurostat starts from gross generation (power plants'
+      own use included), the model from net output; and the 6.18 % aviation cap
+      applies to the modelled consumption rather than the reported one.
 
 # Optional feature flags.  null = choose a sensible default from the model.
 features:
@@ -148,6 +215,9 @@ features:
   # import (not mined here, thermal losses included); "electricity" books the
   # kWh the reactors produce as domestic. Electricity independence is unchanged.
   nuclear_primary: uranium
+  # Supply regions shown on the imports page (e.g. [EU]); null = every region.
+  supply_regions: null
+  self_sufficiency_regions: null
 
 scenarios: []
 

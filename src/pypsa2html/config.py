@@ -131,6 +131,22 @@ class DispatchWindowsConfig:
 
 
 @dataclass
+class ReferenceConfig:
+    """A statistics year drawn in front of the planning horizons.
+
+    ``file`` is a long table in the ``summary.csv`` format (``node, table, row,
+    year, value, unit``, plus an optional ``source`` column), relative to
+    ``root``.  Only the tables it holds get the extra column; every other chart
+    stays on the planning horizons.  See :mod:`pypsa2html.reference`.
+    """
+
+    year: int | None = None
+    file: str | None = None
+    #: Text shown next to the year (bar shading, pie button, note under a chart).
+    label: str = "statistics"
+
+
+@dataclass
 class ModelConfig:
     """How to find and read the model output."""
 
@@ -160,6 +176,8 @@ class ModelConfig:
     #: at the price of reloading networks (~1–3 s per load).
     network_cache_size: int | None = None
     dispatch_windows: DispatchWindowsConfig = field(default_factory=DispatchWindowsConfig)
+    #: Statistics year in front of the horizons (off unless ``year`` and ``file``).
+    reference: ReferenceConfig = field(default_factory=ReferenceConfig)
     #: Keep every N-th snapshot when serialising dispatch charts (``1`` = hourly).
     #: Display-only: chart *shape* stays faithful, HTML payload shrinks ~N×.
     dispatch_step_hours: int = 2
@@ -259,6 +277,13 @@ class FeaturesConfig:
     #: ``references`` ({network: [{year, value, label}]}, regulator totals
     #: marked on the charts).
     network_costs: dict | None = None
+    #: Supply regions of the import caps shown on the ``supply`` page (``"EU"``, a
+    #: country code, ``"Europe"`` for all modelled countries).  ``None`` = all.
+    supply_regions: list[str] | None = None
+    #: Supply regions of the self-sufficiency chart of the ``supply`` page; ``None`` =
+    #: :attr:`supply_regions` (CAN reports: the tables EU only, the chart EU and
+    #: ``"Europe"``; user 2026-12-11).
+    self_sufficiency_regions: list[str] | None = None
 
     #: Accepted :attr:`nuclear_primary` values, mirrored in
     #: ``indicators.NUCLEAR_PRIMARY_LABELS``.
@@ -380,6 +405,31 @@ class OutputConfig:
     #: ``graph_imbalances.csv`` and logs a consolidated summary, and a caller
     #: that wants a gate turns this on.
     fail_on_graph_imbalance: bool = False
+    #: Stacked bars: a category below this share of its bar's absolute total in
+    #: every horizon is merged into one "Other" item (totals unchanged); a category
+    #: above it in any horizon keeps its colour in all horizons. 0 = off.
+    bar_min_share: float = 0.02
+    #: Pages built only for synthetic nodes (country groups, other groups and the
+    #: study-wide sum), never for a single model node (a bidding zone).  On a real
+    #: node's pages their nav entry points to the node's country group.
+    aggregate_pages: list[str] = field(default_factory=list)
+    #: ``False``: no page at all for a single model node (a bus, a bidding zone),
+    #: only for the synthetic ones (country groups, other groups, the study-wide
+    #: sum), and no summary rows for them either: every scenario page behaves as
+    #: an ``aggregate_pages`` entry.
+    real_node_pages: bool = True
+    #: Pages built only for the listed nodes ({page id: [node codes]}), e.g. a page
+    #: whose content is one region's: on every other node its nav entry points to
+    #: the first listed node, and its region selector lists only those nodes.
+    page_nodes: dict[str, list[str]] = field(default_factory=dict)
+    #: Sankeys: links below this share of the region's final energy consumption
+    #: (energy) or of its gross carbon, emitted + captured (carbon), are not drawn,
+    #: per horizon. 0 = only the absolute floor.
+    sankey_min_share: float = 0.0
+    #: Sankeys: draw the EU-wide pools (and, on the carbon Sankey, pipeline gas) as
+    #: ordinary imports and exports, so a region's sources are local production and
+    #: imports only.
+    sankey_merge_trade: bool = False
 
 
 @dataclass
@@ -667,8 +717,10 @@ def load_config(path: str | Path, overrides: dict | None = None) -> Config:
     dispatch_windows = _as_dataclass(
         DispatchWindowsConfig, dict(model_raw.pop("dispatch_windows", {}))
     )
+    reference = _as_dataclass(ReferenceConfig, dict(model_raw.pop("reference", {}) or {}))
     model = _as_dataclass(ModelConfig, model_raw)
     model.dispatch_windows = dispatch_windows
+    model.reference = reference
 
     nodes_raw = dict(merged.get("nodes", {}))
     aggregate = _as_dataclass(AggregateConfig, dict(nodes_raw.pop("aggregate", {})))

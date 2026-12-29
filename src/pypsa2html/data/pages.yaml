@@ -29,13 +29,20 @@ pages:
     sections:
       - {id: key_figures,              title: Key figures,                     builder: keyfigures.scenario_table}
       - {id: key_figures_ghg,          title: CO2 emissions by sector,         builder: indicators.ghg_by_sector, unit: MtCO2eq}
+      - {id: key_figures_electrification, title: Direct electrification rate by sector, builder: indicators.electrification_rate, unit: '%'}
       - {id: key_figures_costs,        title: Annual costs,                    builder: results.annual_costs,     unit: EUR/year}
       - {id: key_figures_capacities,   title: Capacities,                      builder: results.capacities,       unit: GW}
+      # Off by default; read on the solved networks, so they need no csvs/.
+      - {id: key_figures_elec_mix,     title: Electricity supply mix,          builder: keyfigures.electricity_mix,   unit: TWh/year, enabled: false}
+      - {id: key_figures_capacity_overview, title: Installed capacities,       builder: keyfigures.capacity_overview, unit: GW,       enabled: false}
+      - {id: key_figures_storage_overview,  title: Storage capacities,         builder: keyfigures.storage_overview,  unit: GWh,      enabled: false}
+      - {id: key_figures_res_share,    title: Share of renewable energy in gross final energy consumption, builder: keyfigures.renewable_share, unit: '%', enabled: false}
 
   - id: emissions
     title: Emissions
     sections:
       - {id: ghg_by_sector,          title: CO2 emissions by sector,             builder: indicators.ghg_by_sector,            unit: MtCO2eq}
+      - {id: ghg_by_sector_net,      title: "CO2 emissions by sector (net: biogenic CO2 not counted)", builder: indicators.ghg_by_sector_net, unit: MtCO2eq}
       - {id: ghg_by_source,          title: CO2 emissions by source,             builder: indicators.ghg_by_source,            unit: MtCO2eq}
       - {id: ghg_cum_by_sector,      title: Cumulative CO2 emissions by sector,  builder: indicators.ghg_cumulative_by_sector, unit: MtCO2eq}
       - {id: ghg_cum_by_source,      title: Cumulative CO2 emissions by source,  builder: indicators.ghg_cumulative_by_source, unit: MtCO2eq, enabled: false}
@@ -58,10 +65,20 @@ pages:
       - {id: secondary_mix,          title: Mix of secondary energies,                       builder: indicators.secondary_mix,        unit: TWh/year,   enabled: false}
       - {id: fec_by_carrier,         title: Final energy consumption by carrier per sector,  builder: indicators.fec_by_carrier,       unit: TWh/year}
 
+  # Supply regions of PyPSA-Eur-CANEU's import caps (the PatEx "EU" region and each
+  # modelled country outside it); same content on every node, empty without the caps.
+  - id: supply
+    title: Imports and self-sufficiency
+    sections:
+      - {id: supply_phaseout,         title: "Phasing out imported fossil gas and oil: today's suppliers against the demand", builder: phaseout.phaseout, unit: TWh/year}
+      - {id: supply_self_sufficiency, title: "Self-sufficiency per energy carrier: EU and the whole modelled region", builder: supply_limits.self_sufficiency_regions, unit: '%'}
+      - {id: supply_imports,          title: EU imports per energy vector and import caps, builder: supply_limits.imports_by_vector,        unit: TWh/year}
+
   - id: demands
     title: Demands
     sections:
       - {id: sectoral_demands,       title: Sectoral demands,                builder: results.sectoral_demands, unit: TWh/year}
+      - {id: electricity_uses,       title: Electricity uses,                builder: electricity.uses,         unit: TWh/year}
 
   - id: heat
     title: Heat supply

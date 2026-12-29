@@ -62,7 +62,7 @@ Homepage = "https://github.com/squoilin/pypsa2html"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pypsa2html = ["data/*.csv", "data/*.yaml", "report/templates/*.j2"]
+pypsa2html = ["data/*.csv", "data/*.yaml", "report/templates/*.j2", "modern/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

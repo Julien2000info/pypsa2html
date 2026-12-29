@@ -86,6 +86,19 @@ footer.p2h-foot { max-width:1500px; margin:0 auto; padding:1rem 1.2rem 3rem;
 .p2h-table tr.p2h-subtotal td { font-weight:600; }
 .p2h-table tr.p2h-muted-row td { color:var(--p2h-muted); font-style:italic; }
 .p2h-note { color:var(--p2h-muted); font-size:.9rem; margin:.6rem 0; }
+.p2h-info { position:relative; display:inline-flex; align-items:center; justify-content:center;
+  width:1.05em; height:1.05em; margin-left:.4em; border:1px solid var(--p2h-accent);
+  border-radius:50%; color:var(--p2h-accent); font:italic 600 .72rem/1 Georgia, serif;
+  cursor:help; vertical-align:.1em; outline:none; }
+.p2h-info:hover, .p2h-info:focus { background:var(--p2h-accent); color:var(--p2h-bg); }
+.p2h-info-pop { display:none; position:absolute; z-index:60; left:1.6em; top:-.4em;
+  width:max-content; max-width:26rem; padding:.55rem .75rem; text-align:left;
+  background:var(--p2h-bg); color:var(--p2h-fg); border:1px solid var(--p2h-line);
+  border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.15);
+  font-family:system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-style:normal; font-weight:400; font-size:.82rem; line-height:1.4; white-space:normal; }
+.p2h-info:hover .p2h-info-pop, .p2h-info:focus .p2h-info-pop { display:block; }
+.p2h-info-pop ul { margin:.3rem 0 0; padding-left:1.1rem; }
 .p2h-unit { color:var(--p2h-muted); font-size:.8rem; margin:0 0 1rem; }
 .p2h-chart h3 { font-size:1.05rem; margin:1.2rem 0 .2rem; }
 .p2h-chart h4 { font-size:.95rem; margin:1rem 0 .2rem; }
@@ -101,6 +114,8 @@ footer.p2h-foot { max-width:1500px; margin:0 auto; padding:1rem 1.2rem 3rem;
 .p2h-table tr.p2h-group td { font-weight:600; background:var(--p2h-panel);
   text-transform:uppercase; font-size:.75rem; letter-spacing:.05em; color:var(--p2h-muted); }
 .p2h-table td.p2h-indent { padding-left:1.6rem; color:var(--p2h-muted); }
+.p2h-table td.p2h-indent2 { padding-left:3rem; color:var(--p2h-muted); font-style:italic; }
+.p2h-table td.p2h-indent3 { padding-left:4.4rem; color:var(--p2h-muted); font-size:0.92em; }
 .p2h-table th.p2h-ref, .p2h-table td.p2h-ref { background:rgba(0,122,94,.07); }
 .p2h-table td.p2h-unit-col { color:var(--p2h-muted); white-space:nowrap; }
 .p2h-better { color:#1a7f37; }

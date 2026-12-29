@@ -391,42 +391,40 @@ def _carbon_zeros(year_columns) -> pd.DataFrame:
     )
 
 
-def test_bev_sankey_node_unbalanced_without_natural_charging(
-    indicator_ctx, year_columns
-):
+def test_ev_node_unbalanced_without_natural_charging(indicator_ctx, year_columns):
     """The pypsa-wal split books both EV loads as ``bev_fe`` demand.
 
-    Only the charger Link feeds ``bev_se``.  Without copying the inflexible
-    load in as Natural charging, the BEV node has more leaving than arriving
-    — the hole that showed up on the 2026-08-18 Walloon Sankey.
+    Only the charger Link feeds EV final energy.  Without copying the inflexible
+    load in as Natural charging, the node has more leaving than arriving -- the
+    hole that showed up on the 2026-08-18 Walloon Sankey (then on the BEV node,
+    folded since 2026-12-01).
+    """
+    energy = _energy_table(year_columns, {"prebev": 1.0, "preselccftra": 5.0})
+    result = _build(indicator_ctx, "BE", energy, _carbon_zeros(year_columns))
+    imb = indicators.graph_imbalances(result.flows, indicator_ctx.taxonomy, atol=0.01, rtol=0.0)
+    ev = imb[imb["node"] == "bev_fe"]
+    assert not ev.empty
+    assert (ev["gap"] > 3.0).all()  # ~4 TWh of missing natural charging
+
+
+def test_ev_charging_drawn_from_the_grid_without_bev_node(indicator_ctx, year_columns):
+    """Without V2G the BEV pass-through is folded: electricity -> EV, two edges.
+
+    Smart charging is the chargers' grid draw (output + losses) and EV final
+    energy is what the grid delivers, losses included (Julien, 2026-12-01).
     """
     energy = _energy_table(
         year_columns,
-        {"prebev": 1.0, "preselccftra": 5.0},
+        {"prebev": 1.0, "prebevloss": 0.1, "preselccftra": 5.0, "prenatbev": 4.0},
     )
     result = _build(indicator_ctx, "BE", energy, _carbon_zeros(year_columns))
-    imb = indicators.graph_imbalances(result.flows, indicator_ctx.taxonomy, atol=0.01, rtol=0.0)
-    bev = imb[imb["node"] == "bev_se"]
-    assert not bev.empty
-    assert (bev["gap"] > 3.0).all()  # ~4 TWh of missing natural charging
-
-
-def test_bev_sankey_node_balances_with_natural_charging(indicator_ctx, year_columns):
-    energy = _energy_table(
-        year_columns,
-        {"prebev": 1.0, "preselccftra": 5.0, "prenatbev": 4.0},
-    )
-    result = _build(indicator_ctx, "BE", energy, _carbon_zeros(year_columns))
-    imb = indicators.graph_imbalances(result.flows, indicator_ctx.taxonomy, atol=0.01, rtol=0.0)
-    assert imb[imb["node"] == "bev_se"].empty
-    # Two distinct charging edges, so the Sankey can label them separately.
     cols = result.flows.columns
-    assert ("elc_se", "bev_se", "") in cols
-    assert ("elc_se", "bev_se", "nat") in cols
-    smart = result.flows[("elc_se", "bev_se", "")].iloc[0]
-    natural = result.flows[("elc_se", "bev_se", "nat")].iloc[0]
-    assert smart == pytest.approx(1.0)
-    assert natural == pytest.approx(4.0)
+    assert not any("bev_se" in (c[0], c[1]) for c in cols)
+    assert result.flows[("elc_se", "bev_fe", "")].iloc[0] == pytest.approx(1.1)
+    assert result.flows[("elc_se", "bev_fe", "nat")].iloc[0] == pytest.approx(4.0)
+    assert result.flows[("bev_fe", "tra", "")].iloc[0] == pytest.approx(5.1)
+    imb = indicators.graph_imbalances(result.flows, indicator_ctx.taxonomy, atol=0.01, rtol=0.0)
+    assert imb[imb["node"].isin(["bev_fe", "elc_se"])].empty
 
 
 def test_ambient_heat_node_balances_when_agriculture_is_split_out(
@@ -453,3 +451,23 @@ def test_ambient_heat_node_balances_when_agriculture_is_split_out(
     # The correction still happened: 4.0 of rural ambient minus 0.5 agricultural.
     assert result.flows[("pac_fe", "res", "gr")].iloc[0] == pytest.approx(3.5)
     assert result.flows[("pac_pe", "pac_fe", "")].iloc[0] == pytest.approx(6.0)
+
+
+def test_process_nodes_main_input_balances():
+    """Methanolisation, Haber-Bosch, electrobiofuels: inputs = outputs."""
+    import pandas as pd
+    from pypsa2html.indicators import PROCESS_NODES, _close_process_nodes
+
+    cols = pd.MultiIndex.from_tuples(
+        [
+            ("elc_se", "mtn", ""), ("mtn", "met_fe", ""), ("mtn", "per", ""), ("mtn", "vap_se", ""),
+            ("hyd_se", "hbn", ""), ("hbn", "amm_fe", ""), ("hbn", "per", ""),
+            ("hyd_se", "ebf", ""), ("ebf", "pet_fe", "bio"), ("ebf", "per", ""),
+        ],
+        names=("Source", "Target", "Type"),
+    )
+    flows = pd.DataFrame([[54.0, 200.0, 77.0, 5.0, 10.0, 8.0, 4.0, 3.0, 6.0, 2.0]], index=[2050], columns=cols)
+    _close_process_nodes(flows)
+    assert flows[PROCESS_NODES["mtn"]].iloc[0] == 228.0
+    assert flows[PROCESS_NODES["hbn"]].iloc[0] == 2.0
+    assert flows[PROCESS_NODES["ebf"]].iloc[0] == 5.0

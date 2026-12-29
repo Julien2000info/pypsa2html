@@ -436,7 +436,11 @@ it with `after: <id>`. A KPI reads one of these sources:
 
 `balance` exists because the energy graph groups technologies for the Sankey
 (CCGT with and without capture, ground and rooftop PV); a key figure needs the raw
-carrier. `pypsa2html kpis --summary <dir>` lists the row labels a summary carries,
+carrier. A `flow` KPI with `info_sources: true` gets an ⓘ next to its label that
+lists the taxonomy processes its `rows` count, under its `description` (the
+capture lines: which CO₂ sources each one takes; readable names in
+`charts/keyfigures.py` `FLOW_PROCESS_NAMES`).
+`pypsa2html kpis --summary <dir>` lists the row labels a summary carries,
 to write `rows:` against. See
 [D24](docs/DESIGN_DECISIONS.md#d24--a-scenario-report-is-self-contained-the-comparison-reads-summaries).
 
@@ -463,6 +467,15 @@ common output root) holding `<node>_key_figures_compare.html`,
 `<node>_overview_compare.html`, `sensitivity_compare.html`,
 `scenarios_compare.html`, `comparison.csv` and `index.html`. A `build` of several
 scenarios also writes an `index.html` at their common root, pointing at it.
+
+## Modern report (one page per region)
+
+`python -m pypsa2html.modern build --config pypsa2html.yaml --out <folder>` writes one
+self-contained page per country, for all modelled countries and for the EU (when every
+member is modelled): tabs for key figures, final demand, electricity, capacities, energy
+flows, emissions and heat; stacked areas with a pie per year, data tables, PNG / PDF
+downloads and one .ods per page. Two steps (`collect` from the networks, `render` from the
+data files); structure and rules in [docs/MODERN_REPORT.md](docs/MODERN_REPORT.md).
 
 ## Code structure
 
